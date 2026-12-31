@@ -1141,3 +1141,10 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
   2. 调用宿主返回时同时关 `[UIView setAnimationsEnabled:NO]` 与 `CATransaction disableActions`（setAnimationDuration:0），彻底掐掉二次转场；
   3. 判定 pop 改为 `dispatch_after 0.12s` 再比对栈深，避免宿主异步 pop 时"宿主退一层 + 我们再退一层"；
   4. 复位位移统一放到判定之后无条件执行（此时页面已被换掉或需要放回），并注意 `UINavigationTransitionView` 会被下一页面复用，绝不能让位移残留。
+
+## 1.9.3
+- 用户反馈 1.9.2 仍有「重复一次左往右退出动画」，并且「左半屏很快、到屏中间就慢下来」。
+- 日志定位（1.9.2，`00:19:36.459 动画结束，走宿主返回` → `00:19:36.587 已完成返回`，间隔 128ms）：**宿主的返回本身是带动画的 pop**，我们关了 `UIView` 动画与当时的 `CATransaction` 也拦不住它在之后自己开一个事务播 0.25s 转场 → 第二段动画。
+- 修法：
+  1. 主路径改为**自己 `popViewControllerAnimated:NO`**（在滑出动画结束后、页面已在屏外时执行），宿主 `navigationViewDidClickBackButton:` / `onBack` 降级为兜底：只有当栈深没变（宿主/POP 被拦）时才调，且 `setAnimationsEnabled:NO` + `CATransaction disableActions/0` 一起关。
+  2. 滑出动画时长改为**按手指速度算**：`dur = (W - dx) / max(|vx|,700…900)`，夹在 0.10~0.30s，并加 `UIViewAnimationOptionBeginFromCurrentState`；此前固定 0.24s + easeOut，从半程 202pt 一路缓到 375pt，观感就是"左半屏快、中间突然慢"。

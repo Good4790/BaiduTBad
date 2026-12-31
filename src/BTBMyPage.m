@@ -1,21 +1,22 @@
 /*
  * BTBMyPage.m —— 用自建原生页顶替「我的」页
  *
- * 背景（1.3.1 已由日志确认）：
- *   贴吧 12.0.3 的「我的」页整页由 Flutter(Dart) 绘制（视图树里是 FlutterView 375x729），
- *   没有任何 TBCPersonalCreateCenterView / TBCDynamicPersonalFunctionsView 参与运行时渲染。
- *   因此所有 ObjC 钩子（bindData: / setupSubviews / 胶囊隐藏）对它是死的。
+ * 贴吧 12.0.3 的「我的」页整页由 Flutter(Dart) 绘制（FlutterView），ObjC 钩子碰不到它，
+ * 所以这里不碰 Flutter：直接在他所在 host 视图上盖一层不透明原生页。
  *
- * 本文件的做法：不碰 Flutter，直接盖一层原生页上去。
- *   - 钩 FlutterView -didMoveToWindow，只有当它所在的 tab 是最后一个（「我的」）才动手；
- *   - 在 FlutterView 的父视图上挂一个不透明原生页（frame 跟随父视图，autoresizing 自动跟尺寸，
- *     不需要 layoutSubviews 钩子 —— 1.2.x 的递归崩溃就是因为往 layout 里写 frame）；
- *   - FlutterView 本身 alpha 置 0，视觉上被替换，Dart 侧也不再需要出帧；
- *   - 原生页内容：顶部用户卡（头像 + 昵称，数据取自 SAPIMainManager.currentLoginModel）
- *     + 一行三个入口（我的帖子 / 我的收藏 / 浏览历史），位置就是原创作中心胶囊的位置。
+ * 页面结构：
+ *   左上角 扫一扫   ····   右上角 设置
+ *   头像 58pt + 昵称 / 副标题
+ *   关注 xx   粉丝 xx   吧 xx
+ *   [ 我的帖子 | 我的收藏 | 浏览历史 ]   ← 原创作中心胶囊位置
  *
- * 120Hz：整页是静态 UILabel / UIImageView / UIControl，无 UIVisualEffectView、无滚动视图、
- *       无阴影光栅化、无定时器，只有一次头像下载（后台线程同步取，回主线程赋值）。
+ * 1.4.1 用户日志暴露的两个问题：
+ *   · `FlutterView 0x0 已隐` —— 页面尺寸取了 FlutterView.frame（引擎刚建好时是 0x0），
+ *     于是原生页 0x0 不可见，要等下一次 didMoveToWindow 才“慢慢出现”。
+ *     本版：尺寸取宿主 VC 的 view.bounds，并在点中「我的」时立即挂载（不等 Flutter 起来）。
+ *   · 红点 `(锚按钮)` —— 按钮里没找到图标，且回退公式漏减红点宽度，比原来更靠右。
+ *
+ * 120Hz：整页静态控件，无毛玻璃 / 无滚动视图 / 无阴影光栅化 / 无定时器。
  */
 
 #import "BTBCommon.h"
@@ -96,8 +97,8 @@ static void BTBCallVoid1(id obj, NSString *selName, id a1) {
 }
 
 /* 安全 swizzle：
-   FlutterView 的 didMoveToWindow 是继承自 UIView 的，class_getInstanceMethod 会拿到 UIView 的那个；
-   直接 exchange 就等于把 UIView 的实现换掉（全 App 所有视图的 didMoveToWindow 全变），必崩。
+   FlutterView 的 didMoveToWindow 继承自 UIView，class_getInstanceMethod 会拿到 UIView 的那个；
+   直接 exchange 等于把 UIView 的实现换掉（全 App 视图都变），必崩。
    所以先用 class_addMethod 把原实现复制成本类自己的方法，再在「本类」范围内换。 */
 static BOOL BTBSwizzleImp(Class cls, SEL orig, SEL repl, IMP newImp) {
     Method inherited = class_getInstanceMethod(cls, orig);
@@ -106,9 +107,7 @@ static BOOL BTBSwizzleImp(Class cls, SEL orig, SEL repl, IMP newImp) {
                      NSStringFromSelector(orig), NSStringFromClass(cls));
         return NO;
     }
-    if (!class_addMethod(cls, orig, method_getImplementation(inherited), method_getTypeEncoding(inherited))) {
-        /* 返回 NO 说明本类已经有自己的实现，直接用 */
-    }
+    class_addMethod(cls, orig, method_getImplementation(inherited), method_getTypeEncoding(inherited));
     Method m1 = class_getInstanceMethod(cls, orig);
     class_addMethod(cls, repl, method_getImplementation(m1), method_getTypeEncoding(m1));
     Method m2 = class_getInstanceMethod(cls, repl);
@@ -126,10 +125,12 @@ typedef NS_ENUM(NSInteger, BTBMyEntryKind) {
     BTBMyEntryHistory,
 };
 
-/* 前置声明（C 里定义顺序有要求） */
+/* 前置声明 */
 static UIImage *BTBMySymbol(NSString *name, CGFloat pt);
+static NSAttributedString *BTBMyCountsText(NSString *follow, NSString *fans, NSString *forum);
 static NSDictionary *BTBMyResolveUser(void);
-static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarURL);
+static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
+static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel);
 
 #pragma mark - 单个入口（图标在上、文字在下）
 
@@ -158,7 +159,6 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
     return self;
 }
 
-/* 纯静态布局：只有加减和居中，不触发任何宿主 layout */
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize s = self.bounds.size;
@@ -169,19 +169,16 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
     self.titleLabel.frame = CGRectMake(0, top + icon + gap, s.width, textH);
 }
 
-- (void)touchHighlight:(BOOL)on {
-    self.alpha = on ? 0.45 : 1.0;
-}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self touchHighlight:YES];
+    self.alpha = 0.45;
     [super touchesBegan:touches withEvent:event];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self touchHighlight:NO];
+    self.alpha = 1.0;
     [super touchesEnded:touches withEvent:event];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self touchHighlight:NO];
+    self.alpha = 1.0;
     [super touchesCancelled:touches withEvent:event];
 }
 
@@ -190,13 +187,15 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
 #pragma mark - 原生「我的」页
 
 @interface BTBMyPageView : UIView
+@property (nonatomic, strong) UIButton *scanButton;
+@property (nonatomic, strong) UIButton *settingButton;
 @property (nonatomic, strong) UIImageView *avatarView;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UILabel *countsLabel;
 @property (nonatomic, strong) UIView *rowBox;
 @property (nonatomic, strong) NSArray<BTBMyEntryView *> *entries;
 @property (nonatomic, copy) NSString *uid;
-@property (nonatomic, copy) NSString *avatarURL;
 @end
 
 @implementation BTBMyPageView
@@ -206,6 +205,18 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
         self.backgroundColor = [UIColor systemBackgroundColor];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         self.opaque = YES;
+
+        _scanButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_scanButton setImage:BTBMySymbol(@"qrcode.viewfinder", 19.0) forState:UIControlStateNormal];
+        _scanButton.tintColor = [UIColor labelColor];
+        [_scanButton addTarget:self action:@selector(tapScan) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_scanButton];
+
+        _settingButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_settingButton setImage:BTBMySymbol(@"gearshape", 19.0) forState:UIControlStateNormal];
+        _settingButton.tintColor = [UIColor labelColor];
+        [_settingButton addTarget:self action:@selector(tapSetting) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_settingButton];
 
         _avatarView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _avatarView.backgroundColor = [UIColor tertiarySystemFillColor];
@@ -223,6 +234,10 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
         _subLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
         _subLabel.textColor = [UIColor secondaryLabelColor];
         [self addSubview:_subLabel];
+
+        _countsLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _countsLabel.attributedText = BTBMyCountsText(nil, nil, nil);
+        [self addSubview:_countsLabel];
 
         _rowBox = [[UIView alloc] initWithFrame:CGRectZero];
         _rowBox.backgroundColor = [UIColor secondarySystemBackgroundColor];
@@ -247,44 +262,65 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarU
     return self;
 }
 
-/* SF Symbols：线性镂空、自带深色模式适配、矢量渲染，三个图标同一笔画风格 */
+/* SF Symbols：线性镂空、自动深色模式、矢量渲染，五个图标同一笔画风格 */
 static UIImage *BTBMySymbol(NSString *name, CGFloat pt) {
     Class imgCls = [UIImage class];
     if (![imgCls respondsToSelector:NSSelectorFromString(@"systemImageNamed:")]) return nil;
     UIImage *base = ((id (*)(id, SEL, id))objc_msgSend)(imgCls, NSSelectorFromString(@"systemImageNamed:"), name);
     if (!base) return nil;
-    if ([imgCls respondsToSelector:NSSelectorFromString(@"configurationWithPointSize:weight:")]) {
-        id cfgCls = objc_getClass("UIImageSymbolConfiguration");
-        SEL s = NSSelectorFromString(@"configurationWithPointSize:weight:");
-        if (cfgCls && [(id)cfgCls respondsToSelector:s]) {
-            id cfg = ((id (*)(id, SEL, CGFloat, NSInteger))objc_msgSend)((id)cfgCls, s, pt, 4 /* regular */);
-            if (cfg && [base respondsToSelector:NSSelectorFromString(@"imageWithConfiguration:")]) {
-                return ((id (*)(id, SEL, id))objc_msgSend)(base, NSSelectorFromString(@"imageWithConfiguration:"), cfg);
-            }
+    Class cfgCls = objc_getClass("UIImageSymbolConfiguration");
+    SEL s = NSSelectorFromString(@"configurationWithPointSize:weight:");
+    if (cfgCls && [(id)cfgCls respondsToSelector:s]) {
+        id cfg = ((id (*)(id, SEL, CGFloat, NSInteger))objc_msgSend)((id)cfgCls, s, pt, 4 /* regular */);
+        if (cfg && [base respondsToSelector:NSSelectorFromString(@"imageWithConfiguration:")]) {
+            return ((id (*)(id, SEL, id))objc_msgSend)(base, NSSelectorFromString(@"imageWithConfiguration:"), cfg);
         }
     }
     return base;
+}
+
+/* 「关注 12  粉丝 34  吧 56」：数字加粗、标签灰色，缺数据用 - 占位 */
+static NSAttributedString *BTBMyCountsText(NSString *follow, NSString *fans, NSString *forum) {
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSDictionary *keyAttr = @{ NSFontAttributeName: [UIFont systemFontOfSize:11.0],
+                               NSForegroundColorAttributeName: [UIColor secondaryLabelColor] };
+    NSDictionary *valAttr = @{ NSFontAttributeName: [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold],
+                               NSForegroundColorAttributeName: [UIColor labelColor] };
+    NSArray *pairs = @[ @[ @"关注 ", follow ?: @"-" ], @[ @"粉丝 ", fans ?: @"-" ], @[ @"吧 ", forum ?: @"-" ] ];
+    for (NSUInteger i = 0; i < pairs.count; i++) {
+        if (i > 0) {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"   " attributes:keyAttr]];
+        }
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[pairs[i] objectAtIndex:0] attributes:keyAttr]];
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[pairs[i] objectAtIndex:1] attributes:valAttr]];
+    }
+    return out;
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
     CGFloat top = self.safeAreaInsets.top;
-    if (top <= 0) top = 20.0;
+    if (top <= 0) top = 44.0;
+
+    /* 顶栏：左扫一扫、右设置 */
+    CGFloat barH = 40.0;
+    self.scanButton.frame = CGRectMake(8.0, top + 4.0, barH, barH);
+    self.settingButton.frame = CGRectMake(w - barH - 8.0, top + 4.0, barH, barH);
 
     CGFloat pad = 16.0;
     CGFloat avatar = 58.0;
-    CGFloat cardY = top + 12.0;
+    CGFloat cardY = top + barH + 8.0;
 
     self.avatarView.frame = CGRectMake(pad, cardY, avatar, avatar);
 
     CGFloat textX = pad + avatar + 14.0;
     CGFloat textW = w - textX - pad;
-    self.nameLabel.frame = CGRectMake(textX, cardY + 6.0, textW, 26.0);
-    self.subLabel.frame = CGRectMake(textX, cardY + 34.0, textW, 18.0);
+    self.nameLabel.frame = CGRectMake(textX, cardY + 1.0, textW, 25.0);
+    self.subLabel.frame = CGRectMake(textX, cardY + 24.0, textW, 15.0);
+    self.countsLabel.frame = CGRectMake(textX, cardY + 40.0, textW, 18.0);
 
-    /* 三入口行：位置即原创作中心胶囊的位置（用户卡正下方），一行三个等分 */
-    CGFloat rowY = cardY + avatar + 16.0;
+    CGFloat rowY = cardY + avatar + 14.0;
     CGFloat rowH = 66.0;
     self.rowBox.frame = CGRectMake(pad, rowY, w - pad * 2.0, rowH);
 
@@ -296,15 +332,26 @@ static UIImage *BTBMySymbol(NSString *name, CGFloat pt) {
 }
 
 - (void)entryTapped:(BTBMyEntryView *)sender {
-    BTBMyOpenEntry(sender.kind, self.uid, self.avatarURL);
+    BTBMyOpenEntry(sender.kind, self.uid, self);
 }
 
-- (void)fillWithName:(NSString *)name sub:(NSString *)sub uid:(NSString *)uid url:(NSString *)url {
-    self.nameLabel.text = name.length ? name : @"贴吧用户";
-    self.subLabel.text = sub;
-    self.uid = uid;
-    self.avatarURL = url;
+- (void)tapScan {
+    BTBLogAlways(@"[my] 点击 扫一扫");
+    BTBMyOpenClass(@"TBCQRCodeScannerViewController", nil);
+}
+
+- (void)tapSetting {
+    BTBLogAlways(@"[my] 点击 设置");
+    BTBMyOpenClass(@"TBCSettingViewController", nil);
+}
+
+- (void)fillWithUser:(NSDictionary *)user {
+    self.nameLabel.text = user[@"name"] ?: @"贴吧用户";
+    self.subLabel.text = user[@"sub"];
+    self.uid = user[@"uid"];
+    self.countsLabel.attributedText = BTBMyCountsText(user[@"follow"], user[@"fans"], user[@"forum"]);
     [self setNeedsLayout];
+    NSString *url = user[@"url"];
     if (url.length) [self performSelectorInBackground:@selector(loadAvatarInBackground:) withObject:url];
 }
 
@@ -317,7 +364,6 @@ static UIImage *BTBMySymbol(NSString *name, CGFloat pt) {
             BTBLogAlways(@"[my] 头像下载失败 %@", urlStr);
             return;
         }
-        BTBLogAlways(@"[my] 头像已下载 %lu 字节", (unsigned long)d.length);
         [self performSelectorOnMainThread:@selector(applyAvatar:) withObject:img waitUntilDone:NO];
     }
 }
@@ -328,7 +374,7 @@ static UIImage *BTBMySymbol(NSString *name, CGFloat pt) {
 
 @end
 
-#pragma mark - 入口点击
+#pragma mark - 打开页面
 
 static UIViewController *BTBTopMostVC(void) {
     UIWindow *key = nil;
@@ -339,7 +385,6 @@ static UIViewController *BTBTopMostVC(void) {
     if (!key) key = wins.firstObject;
     UIViewController *vc = key.rootViewController;
 
-    /* 顺着 tab -> nav -> presented 一路钻到最上层 */
     BOOL moved = YES;
     int guard = 0;
     while (moved && guard++ < 12) {
@@ -369,119 +414,61 @@ static void BTBMyPush(UIViewController *vc) {
     }
 }
 
-static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, NSString *avatarURL) {
-    NSString *used = nil;
+static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
+    Class c = NSClassFromString(clsName);
+    if (!c) {
+        BTBLogAlways(@"[my] 类缺失 %@", clsName);
+        return NO;
+    }
+    id vc = nil;
+    if (initSel.length) vc = BTBCall0([c alloc], initSel);
+    if (!vc) vc = BTBCall0([c alloc], @"init");
+    if (!vc) {
+        BTBLogAlways(@"[my] %@ 初始化失败", clsName);
+        return NO;
+    }
+    BTBLogAlways(@"[my] 打开 %@", clsName);
+    BTBMyPush(vc);
+    return YES;
+}
+
+static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from) {
+    (void)from;
     @try {
         if (kind == BTBMyEntryPost) {
             Class c = NSClassFromString(@"TBCRebornPersonalPostViewController");
-            if (c) {
-                id vc = BTBCallIN2([c alloc], @"initWithUserID:isHost:", (uid.length ? uid : @""), NO);
-                if (vc) { used = @"TBCRebornPersonalPostViewController init:isHost:"; BTBMyPush(vc); }
+            id vc = c ? BTBCallIN2([c alloc], @"initWithUserID:isHost:", (uid.length ? uid : @""), NO) : nil;
+            if (vc) {
+                BTBLogAlways(@"[my] 入口 帖子 → TBCRebornPersonalPostViewController");
+                BTBMyPush(vc);
+                return;
             }
-            if (!used) {
-                Class c2 = NSClassFromString(@"TBCMyPostViewController");
-                if (c2) {
-                    id vc = BTBCall0([c2 alloc], @"init");
-                    if (vc) {
-                        if (uid.length) BTBCallVoid1(vc, @"setUserID:", uid);
-                        used = @"TBCMyPostViewController init";
-                        BTBMyPush(vc);
-                    }
-                }
+            if (BTBMyOpenClass(@"TBCMyPostViewController", nil)) {
+                BTBLogAlways(@"[my] 入口 帖子 → TBCMyPostViewController（兜底）");
+                return;
             }
         } else if (kind == BTBMyEntryFavorite) {
             NSArray *cands = @[ @"TBCFavoriteForumViewController", @"TBCPersonFavouriteBarsViewController" ];
             for (NSString *n in cands) {
-                Class c = NSClassFromString(n);
-                if (!c) continue;
-                id vc = BTBCall0([c alloc], @"init");
-                if (!vc) continue;
-                used = n;
-                BTBMyPush(vc);
-                break;
+                if (BTBMyOpenClass(n, nil)) {
+                    BTBLogAlways(@"[my] 入口 收藏 → %@", n);
+                    return;
+                }
             }
         } else {
             Class c = NSClassFromString(@"TBCUserHistoryViewController");
-            if (c) {
-                id vc = BTBCallIN3([c alloc], @"initWithSourceType:forumName:dateFilter:", 0, @"", nil);
-                if (vc) { used = @"TBCUserHistoryViewController"; BTBMyPush(vc); }
+            id vc = c ? BTBCallIN3([c alloc], @"initWithSourceType:forumName:dateFilter:", 0, @"", nil) : nil;
+            if (vc) {
+                BTBLogAlways(@"[my] 入口 历史 → TBCUserHistoryViewController");
+                BTBMyPush(vc);
+                return;
             }
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] 入口 %ld 打开异常：%@", (long)kind, e.reason);
         return;
     }
-    if (used) BTBLogAlways(@"[my] 入口 %ld 点击 → %@", (long)kind, used);
-    else BTBLogAlways(@"[my] 入口 %ld 点击：候选 VC 都不可用（类缺失或 init 失 败）", (long)kind);
-}
-
-#pragma mark - 挂载
-
-static const void *kBTBMyOverlayKey = &kBTBMyOverlayKey;
-static BOOL gBTBMyAttachLogged = NO;
-
-static UITabBarController *BTBFindTabController(void) {
-    NSArray *wins = [UIApplication sharedApplication].windows;
-    for (UIWindow *w in wins) {
-        UIViewController *vc = w.rootViewController;
-        if ([vc isKindOfClass:[UITabBarController class]]) return (UITabBarController *)vc;
-        /* 常见一层包：nav -> tab 或自定义容器 */
-        for (UIViewController *child in vc.childViewControllers) {
-            if ([child isKindOfClass:[UITabBarController class]]) return (UITabBarController *)child;
-        }
-    }
-    return nil;
-}
-
-/* 「我的」= 底栏最后一项。Flutter 在别的 tab 上也用，必须区分，否则会把别的 Flutter 页也盖掉。 */
-static BOOL BTBMyIsMyTabForView(UIView *v) {
-    UITabBarController *tab = BTBFindTabController();
-    if (!tab || tab.viewControllers.count < 2) return NO;
-    if (tab.selectedIndex != (NSInteger)tab.viewControllers.count - 1) return NO;
-
-    /* 判据一：视图在最后一项 VC 的视图树里 */
-    UIView *lastView = [[tab.viewControllers lastObject] view];
-    if (lastView) {
-        UIView *p = v;
-        while (p) { if (p == lastView) return YES; p = p.superview; }
-    }
-    /* 判据二：VC 链能爬到同一个 tab 控制器 */
-    UIResponder *r = v;
-    while (r) {
-        if ([r isKindOfClass:[UIViewController class]]) {
-            if (((UIViewController *)r).tabBarController == tab) return YES;
-        }
-        r = r.nextResponder;
-    }
-    return NO;
-}
-
-static void BTBMyAttach(UIView *flutter) {
-    UIView *host = flutter.superview;
-    if (!host) return;
-    if (!BTBMyIsMyTabForView(flutter)) return;
-
-    BTBMyPageView *page = objc_getAssociatedObject(flutter, kBTBMyOverlayKey);
-    if (!page) {
-        page = [[BTBMyPageView alloc] initWithFrame:flutter.frame];
-        [host addSubview:page];
-        objc_setAssociatedObject(flutter, kBTBMyOverlayKey, page, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-        /* FlutterView 整层隐掉：视觉上被原生页替换，Dart 侧也不再出帧 */
-        flutter.alpha = 0.0;
-
-        NSDictionary *user = BTBMyResolveUser();
-        [page fillWithName:user[@"name"] sub:user[@"sub"] uid:user[@"uid"] url:user[@"url"]];
-        BTBLogAlways(@"[my] 「我的」页已替换为原生页（FlutterView %.0fx%.0f 已隐）v=%s",
-                     flutter.frame.size.width, flutter.frame.size.height, BTB_VERSION_STR);
-    } else {
-        [host bringSubviewToFront:page];
-        if (!CGSizeEqualToSize(page.frame.size, host.bounds.size)) page.frame = host.bounds;
-    }
-    if (!gBTBMyAttachLogged) {
-        gBTBMyAttachLogged = YES;
-        BTBLogAlways(@"[my] 原生页布局：用户卡 58pt + 三入口行 66pt（原胶囊位置）");
-    }
+    BTBLogAlways(@"[my] 入口 %ld 点击：候选 VC 都不可用", (long)kind);
 }
 
 #pragma mark - 用户卡数据
@@ -494,117 +481,223 @@ static NSString *BTBMyAvatarURL(NSString *portrait, NSString *osHead) {
     return [NSString stringWithFormat:@"https://himg.bdimg.com/sys/portrait/item/%@.jpg", portrait];
 }
 
+static NSString *BTBMyNumString(id v) {
+    if (!v) return nil;
+    if ([v isKindOfClass:[NSNumber class]]) {
+        long long n = [v longLongValue];
+        if (n >= 10000) return [NSString stringWithFormat:@"%.1fw", n / 10000.0];
+        return [NSString stringWithFormat:@"%lld", n];
+    }
+    if ([v isKindOfClass:[NSString class]] && [v length]) return v;
+    return nil;
+}
+
+static id BTBMyKVC(id obj, NSString *key) {
+    if (!obj) return nil;
+    @try {
+        return [obj valueForKey:key];
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+/* 关注 / 粉丝 / 吧：找 TBCPersonalInfoManager 的缓存 profile，再逐字段试 */
+static NSDictionary *BTBMyResolveCounts(void) {
+    id mgr = nil;
+    Class c = NSClassFromString(@"TBCPersonalInfoManager");
+    NSArray *accs = @[ @"sharedInstance", @"sharedManager", @"defaultManager", @"manager", @"instance" ];
+    for (NSString *a in accs) {
+        mgr = c ? BTBCall0([c class], a) : nil;
+        if (mgr) break;
+    }
+    id prof = BTBCall0(mgr, @"cachedProfile");
+    if (!prof) prof = BTBCall0(BTBCall0(mgr, @"personalInfoModel"), @"profile");
+
+    if (!prof) {
+        BTBLogAlways(@"[my] 统计数据：无缓存 profile（manager=%@）", mgr ? NSStringFromClass([mgr class]) : @"缺失");
+        return nil;
+    }
+
+    NSString *follow = BTBMyNumString(BTBMyKVC(prof, @"followNum"));
+    if (!follow) follow = BTBMyNumString(BTBMyKVC(prof, @"followCount"));
+    if (!follow) follow = BTBMyNumString(BTBMyKVC(prof, @"concernNum"));
+    NSString *fans = BTBMyNumString(BTBMyKVC(prof, @"fansNum"));
+    if (!fans) fans = BTBMyNumString(BTBMyKVC(prof, @"fansCount"));
+    NSString *forum = BTBMyNumString(BTBMyKVC(prof, @"forumNum"));
+    if (!forum) forum = BTBMyNumString(BTBMyKVC(prof, @"forumnum"));
+    if (!forum) forum = BTBMyNumString(BTBMyKVC(prof, @"forumCount"));
+
+    if (!follow || !fans || !forum) {
+        id user = BTBMyKVC(prof, @"user");
+        if (user) {
+            if (!follow) follow = BTBMyNumString(BTBMyKVC(user, @"followNum"));
+            if (!fans) fans = BTBMyNumString(BTBMyKVC(user, @"fansNum"));
+            if (!forum) forum = BTBMyNumString(BTBMyKVC(user, @"forumNum"));
+        }
+    }
+
+    BTBLogAlways(@"[my] 统计数据 关注=%@ 粉丝=%@ 吧=%@（profile=%@）",
+                 follow ?: @"?", fans ?: @"?", forum ?: @"?", NSStringFromClass([prof class]));
+
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    if (follow) d[@"follow"] = follow;
+    if (fans) d[@"fans"] = fans;
+    if (forum) d[@"forum"] = forum;
+    return d.count ? d : nil;
+}
+
 static NSDictionary *BTBMyResolveUser(void) {
     id model = nil;
     NSString *source = nil;
 
-    /* 1) SAPIMainManager.currentLoginModel —— 12.0.3 里唯一确认的当前登录模型入口 */
-    Class main = NSClassFromString(@"SAPIMainManager");
-    if (main) {
-        NSArray *accs = @[ @"sharedInstance", @"defaultManager", @"sharedManager", @"instance", @"manager" ];
-        for (NSString *a in accs) {
-            id mgr = BTBCall0([main class], a);
-            if (mgr) BTBLogAlways(@"[my] SAPIMainManager 可访问器 %@ => %@", a, NSStringFromClass([mgr class]));
-            id m = BTBCall0(mgr, @"currentLoginModel");
-            if (m) { model = m; source = [NSString stringWithFormat:@"SAPIMainManager.%@ -> currentLoginModel", a]; break; }
-        }
-    }
-
-    /* 2) 兜底：任何 SAPI/Login/Account 类上的 currentLoginModel / loginModel */
-    if (!model) {
-        int cnt = objc_getClassList(NULL, 0);
-        if (cnt > 0) {
-            Class *list = (Class *)malloc(sizeof(Class) * cnt);
-            if (list) {
-                cnt = objc_getClassList(list, cnt);
-                for (int i = 0; i < cnt && !model; i++) {
-                    const char *nm = class_getName(list[i]);
-                    if (!nm) continue;
-                    if (!(strstr(nm, "SAPI") || strstr(nm, "Login") || strstr(nm, "Account"))) continue;
-                    Class c = list[i];
-                    id obj = c;
-                    NSArray *accs = @[ @"sharedInstance", @"defaultManager", @"sharedManager", @"instance" ];
-                    for (NSString *a in accs) {
-                        id mgr = BTBCall0(obj, a);
-                        if (!mgr) continue;
-                        id m = BTBCall0(mgr, @"currentLoginModel");
-                        if (!m) m = BTBCall0(mgr, @"loginModel");
-                        if (m) {
-                            model = m;
-                            source = [NSString stringWithFormat:@"%s.%@ -> currentLoginModel/loginModel", nm, a.UTF8String];
-                            break;
-                        }
-                    }
-                }
-                free(list);
+    NSArray *table = @[ @[ @"SAPIMainManager", @"currentLoginModel" ],
+                        @[ @"BIMUserManager", @"currentLoginUser" ],
+                        @[ @"ALALiveAccountManager", @"loginModel" ] ];
+    NSArray *accs0 = @[ @"sharedInstance", @"sharedManager", @"defaultManager", @"instance", @"manager", @"shared" ];
+    for (NSArray *row in table) {
+        if (model) break;
+        Class c = NSClassFromString([row objectAtIndex:0]);
+        if (!c) continue;
+        for (NSString *a in accs0) {
+            id mgr = BTBCall0([c class], a);
+            if (!mgr) continue;
+            id m = BTBCall0(mgr, [row objectAtIndex:1]);
+            if (m) {
+                model = m;
+                source = [NSString stringWithFormat:@"%@.%@ -> %@", [row objectAtIndex:0], a, [row objectAtIndex:1]];
+                break;
             }
         }
     }
 
     NSString *uidFallback = nil;
     {
-        UITabBarController *tab = BTBFindTabController();
+        NSArray *wins = [UIApplication sharedApplication].windows;
+        UITabBarController *tab = nil;
+        for (UIWindow *w in wins) {
+            if ([w.rootViewController isKindOfClass:[UITabBarController class]]) { tab = (UITabBarController *)w.rootViewController; break; }
+        }
         for (UIViewController *vc in tab.viewControllers) {
             id u = BTBCall0(vc, @"currentUserUID");
             if (u) { uidFallback = [u isKindOfClass:[NSString class]] ? u : [u description]; break; }
         }
-        if (uidFallback.length) BTBLogAlways(@"[my] 首页 VC 提供 uid=%@", uidFallback);
-    }
-
-    NSString *name = nil, *sub = nil, *uid = nil, *url = nil;
-    if (model) {
-        BTBLogAlways(@"[my] 登录模型 %@（来源 %@）", NSStringFromClass([model class]), source);
-
-        name = BTBCall0(model, @"displayname");
-        if (![name isKindOfClass:[NSString class]] || !name.length) {
-            NSString *un = BTBCall0(model, @"uname");
-            if ([un isKindOfClass:[NSString class]]) name = un;
-        }
-        NSString *uname = BTBCall0(model, @"uname");
-        if ([uname isKindOfClass:[NSString class]] && [name isEqualToString:uname] == NO && uname.length) sub = uname;
-
-        id u = BTBCall0(model, @"uid");
-        if (u) uid = [u isKindOfClass:[NSString class]] ? u : [u description];
-        if (!uid.length) uid = uidFallback;
-
-        id portrait = BTBCall0(model, @"portrait");
-        id osHead = BTBCall0(model, @"os_headImgURLString");
-        url = BTBMyAvatarURL(portrait, osHead);
-        if (!sub.length) sub = uid.length ? [NSString stringWithFormat:@"ID %@", uid] : nil;
-        BTBLogAlways(@"[my] 用户卡：昵称=%@ 副标题=%@ 头像=%@", name, sub, url);
-    } else {
-        /* 3) 再兜底：NSUserDefaults 里找含 login 的项，只记 key 名，不猜数据结构 */
-        NSDictionary *ud = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-        NSMutableArray *keys = [NSMutableArray array];
-        for (NSString *k in ud) {
-            NSString *lk = k.lowercaseString;
-            if ([lk containsString:@"login"] || [lk containsString:@"portrait"]) {
-                if (keys.count < 12) [keys addObject:k];
-            }
-        }
-        BTBLogAlways(@"[my] 未取到登录模型；NSUserDefaults 相关 key=%s", keys.count ? [[keys componentsJoinedByString:@","] UTF8String] : "无");
-        name = @"贴吧用户";
     }
 
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    if (name) d[@"name"] = name;
-    if (sub) d[@"sub"] = sub;
-    if (uid) d[@"uid"] = uid;
-    if (url) d[@"url"] = url;
+    if (model) {
+        NSString *name = BTBCall0(model, @"displayname");
+        if (![name isKindOfClass:[NSString class]] || !name.length) name = BTBCall0(model, @"uname");
+        NSString *uname = BTBCall0(model, @"uname");
+        NSString *sub = nil;
+        if ([uname isKindOfClass:[NSString class]] && uname.length && ![uname isEqualToString:name]) sub = uname;
+
+        id u = BTBCall0(model, @"uid");
+        NSString *uid = u ? ([u isKindOfClass:[NSString class]] ? u : [u description]) : nil;
+        if (!uid.length) uid = uidFallback;
+        if (!sub.length && uid.length) sub = [NSString stringWithFormat:@"ID %@", uid];
+
+        NSString *url = BTBMyAvatarURL(BTBCall0(model, @"portrait"), BTBCall0(model, @"os_headImgURLString"));
+        if (name) d[@"name"] = name;
+        if (sub) d[@"sub"] = sub;
+        if (uid) d[@"uid"] = uid;
+        if (url) d[@"url"] = url;
+        BTBLogAlways(@"[my] 用户卡：昵称=%@ 副标题=%@ 头像=%@（%@）", name, sub, url, source);
+    } else {
+        d[@"name"] = @"贴吧用户";
+        if (uidFallback.length) d[@"uid"] = uidFallback;
+        BTBLogAlways(@"[my] 未取到登录模型（uid 兜底=%@）", uidFallback);
+    }
+
+    NSDictionary *counts = BTBMyResolveCounts();
+    if (counts) [d addEntriesFromDictionary:counts];
     return d;
+}
+
+#pragma mark - 挂载（点中「我的」立刻挂，不等 Flutter 起来）
+
+static const void *kBTBMyPageKey = &kBTBMyPageKey;
+static BOOL gBTBMyAttachLogged = NO;
+
+static UITabBarController *BTBFindTabController(void) {
+    NSArray *wins = [UIApplication sharedApplication].windows;
+    for (UIWindow *w in wins) {
+        UIViewController *vc = w.rootViewController;
+        if ([vc isKindOfClass:[UITabBarController class]]) return (UITabBarController *)vc;
+        for (UIViewController *child in vc.childViewControllers) {
+            if ([child isKindOfClass:[UITabBarController class]]) return (UITabBarController *)child;
+        }
+    }
+    return nil;
+}
+
+static BOOL BTBMyIsMyTabSelected(void) {
+    UITabBarController *tab = BTBFindTabController();
+    if (!tab || tab.viewControllers.count < 2) return NO;
+    return (tab.selectedIndex == (NSInteger)tab.viewControllers.count - 1);
+}
+
+/* 把 host 视图树里所有 FlutterView 隐掉（Dart 侧不再出帧） */
+static void BTBMyHideFlutterIn(UIView *root) {
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger guard = 0;
+    while (queue.count && guard++ < 400) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn rangeOfString:@"Flutter" options:NSCaseInsensitiveSearch].location != NSNotFound && v.alpha != 0.0) {
+            v.alpha = 0.0;
+        }
+        if (v.subviews.count) [queue addObjectsFromArray:v.subviews];
+    }
+}
+
+/* 保证「我的」页被原生页覆盖；点中该 tab 时立即调用 */
+void BTBMyEnsureForTab(void) {
+    if (!BTBMyIsMyTabSelected()) return;
+
+    UITabBarController *tab = BTBFindTabController();
+    UIViewController *last = [tab.viewControllers lastObject];
+    UIView *host = last.view;             /* 触发 view 加载，Flutter 也会因此更早起 */
+    if (!host) return;
+
+    BTBMyPageView *page = objc_getAssociatedObject(host, kBTBMyPageKey);
+    if (!page) {
+        page = [[BTBMyPageView alloc] initWithFrame:host.bounds];
+        [host addSubview:page];
+        objc_setAssociatedObject(host, kBTBMyPageKey, page, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [page fillWithUser:BTBMyResolveUser()];
+        BTBLogAlways(@"[my] 「我的」页已挂原生页 %.0fx%.0f（host=%@）v=%s",
+                     host.bounds.size.width, host.bounds.size.height,
+                     NSStringFromClass([host class]), BTB_VERSION_STR);
+    } else {
+        [host bringSubviewToFront:page];
+        if (!CGRectEqualToRect(page.frame, host.bounds)) page.frame = host.bounds;
+    }
+
+    BTBMyHideFlutterIn(host);
+
+    if (!gBTBMyAttachLogged) {
+        gBTBMyAttachLogged = YES;
+        BTBLogAlways(@"[my] 布局：顶栏 40 + 用户卡 58 + 统计行 + 三入口 66");
+    }
 }
 
 #pragma mark - 钩子
 
 static void btb_fv_didMove(void *self, SEL _cmd) {
-    /* 关键：交换后 _cmd（didMoveToWindow）指向的就是本函数，调它 = 无限递归（1.4.0 崩溃原因）。
-       原实现一定在替换选择子 btb_fv_didMoveToWindow 上，必须调那个。 */
+    /* 交换后 _cmd（didMoveToWindow）指向本函数，调它 = 无限递归（1.4.0 崩溃）。
+       原实现在替换选择子 btb_fv_didMoveToWindow 上。 */
     static int depth = 0;
     if (depth > 0) return;
     depth++;
     ((void (*)(void *, SEL))objc_msgSend)(self, NSSelectorFromString(@"btb_fv_didMoveToWindow"));
     @try {
-        BTBMyAttach((__bridge UIView *)self);
+        BTBMyEnsureForTab();
+        /* Flutter 视图后加进来会盖住原生页，这里再拿回最上层 */
+        UITabBarController *tab = BTBFindTabController();
+        UIView *host = tab.viewControllers.lastObject.view;
+        BTBMyPageView *page = objc_getAssociatedObject(host, kBTBMyPageKey);
+        if (page && page.superview) [page.superview bringSubviewToFront:page];
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] attach 异常：%@", e.reason);
     }
@@ -614,11 +707,11 @@ static void btb_fv_didMove(void *self, SEL _cmd) {
 void BTBInstallMyPageHooks(void) {
     Class fv = NSClassFromString(@"FlutterView");
     if (!fv) {
-        BTBLogAlways(@"[my] 未找到 FlutterView 类，我的页替换不可用");
-        return;
+        BTBLogAlways(@"[my] 未找到 FlutterView 类（仍可挂：点 tab 时挂载）");
+    } else {
+        BOOL ok = BTBSwizzleImp(fv, @selector(didMoveToWindow),
+                                NSSelectorFromString(@"btb_fv_didMoveToWindow"),
+                                (IMP)btb_fv_didMove);
+        BTBLogAlways(@"[my] FlutterView -didMoveToWindow 钩子=%s", ok ? "ok" : "fail");
     }
-    BOOL ok = BTBSwizzleImp(fv, @selector(didMoveToWindow),
-                            NSSelectorFromString(@"btb_fv_didMoveToWindow"),
-                            (IMP)btb_fv_didMove);
-    BTBLogAlways(@"[my] FlutterView -didMoveToWindow 钩子=%s", ok ? "成功" : "失败");
 }

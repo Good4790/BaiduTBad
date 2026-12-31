@@ -346,33 +346,49 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     for (NSUInteger i = 0; i < badges.count; i++) {
         UIView *bg = [badges objectAtIndex:i];
         UIView *owner = [owners objectAtIndex:i];
-        /* 锚点从「按钮」换成「按钮里的图标」：
-           按钮 71x48，图标只有 ~26x26 居中，钉在按钮右上角会离图标很远（用户实测「分得太开」）。
-           取图标右上角，再让红点与图标有 5pt 交集 —— 就是「搭在图标角上」的效果。 */
+        /* 锚点必须是「按钮里的图标」，不是按钮本身：
+           UITabBarButton 71x48，图标只有 ~26x26 居中，钉在按钮边角会离图标很远。
+           取法按优先级：① 按钮里的 UIImageView（尺寸 8..40）；② 用标题 label 反推图标框
+           （图标在 label 正上方，宽 26）；③ 实在没有才用按钮，且必须减去红点宽度。 */
+        CGFloat iconW = 26.0;
         UIView *icon = nil;
+        UILabel *label = nil;
         for (UIView *sv in owner.subviews) {
             if (sv.hidden || sv.alpha < 0.05) continue;
-            if ([sv isKindOfClass:[UIImageView class]]) { icon = sv; break; }
-        }
-        if (!icon) {
-            for (UIView *sv in owner.subviews) {
-                if (sv.hidden) continue;
-                if ([NSStringFromClass([sv class]) rangeOfString:@"Image" options:NSCaseInsensitiveSearch].location != NSNotFound
-                    && sv.bounds.size.width > 6) { icon = sv; break; }
+            if (!icon && [sv isKindOfClass:[UIImageView class]]) {
+                CGSize is = sv.bounds.size;
+                if (is.width >= 8 && is.width <= 40 && is.height >= 8 && is.height <= 40) icon = sv;
             }
+            if (!label && [sv isKindOfClass:[UILabel class]]) label = (UILabel *)sv;
         }
-        CGRect anchor = owner.frame;
-        if (icon) anchor = [icon convertRect:icon.bounds toView:bar];
-        CGFloat x = CGRectGetMaxX(anchor) - 5.0;
-        CGFloat y = CGRectGetMinY(anchor) - 5.0;
+
+        CGRect iconRect;
+        NSString *anchorName = nil;
+        if (icon) {
+            iconRect = [icon convertRect:icon.bounds toView:bar];
+            anchorName = @"图标";
+        } else if (label) {
+            CGRect lr = [label convertRect:label.bounds toView:bar];
+            iconRect = CGRectMake(CGRectGetMidX(lr) - iconW / 2.0,
+                                  CGRectGetMinY(lr) - iconW - 2.0,
+                                  iconW, iconW);
+            anchorName = @"图标(label反推)";
+        } else {
+            CGRect of = owner.frame;
+            iconRect = CGRectMake(CGRectGetMidX(of) - iconW / 2.0, CGRectGetMinY(of) + 2.0, iconW, iconW);
+            anchorName = @"图标(几何)";
+        }
+
+        /* 红点压住图标右上角 5pt：不是「放在旁边」，是「搭上去」 */
+        CGFloat x = CGRectGetMaxX(iconRect) - 5.0;
+        CGFloat y = CGRectGetMinY(iconRect) - 5.0;
         if (y < 0) y = 0;
         if (fabs(bg.frame.origin.x - x) >= 0.5 || fabs(bg.frame.origin.y - y) >= 0.5) {
             CGRect f = bg.frame;
             f.origin = CGPointMake(x, y);
             bg.frame = f;
         }
-        [xs addObject:[NSString stringWithFormat:@"%@@%.0f,%.0f(锚%@)", BTBTabLabelIn(owner, 0) ?: @"?", x, y,
-                        icon ? @"图标" : @"按钮"]];
+        [xs addObject:[NSString stringWithFormat:@"%@@%.0f,%.0f(锚%@)", BTBTabLabelIn(owner, 0) ?: @"?", x, y, anchorName]];
     }
 
     if (!gBTBTabBadgeLogged && badges.count) {
@@ -833,6 +849,16 @@ static void btb_tab_didSelect(id self, SEL _cmd, UITabBar *bar, UITabBarItem *it
     BTBLogAlways(@"[tab] 点击底栏项「%@」 items序=%ld（%@）", t ?: @"?", idx,
                  NSStringFromClass([self class]));
     BTBProbeDumpSoon();
+    /* 点中「我的」时立刻挂原生页：Flutter 引擎起来要几百 ms，等它起来再挂就会看到空白期 */
+    if ([t isEqualToString:@"我的"] || [t isEqualToString:@"视频"]) {
+        UITabBarController *tc = [self isKindOfClass:[UITabBarController class]] ? (UITabBarController *)self : nil;
+        if (!tc && [self isKindOfClass:[UIViewController class]]) tc = ((UIViewController *)self).tabBarController;
+        if (tc && tc.viewControllers.count > 1 && tc.selectedIndex != (NSInteger)tc.viewControllers.count - 1) {
+            /* didSelect 早于 selectedIndex 更新，强制先到位 */
+            tc.selectedIndex = tc.viewControllers.count - 1;
+        }
+        BTBMyEnsureForTab();
+    }
 }
 
 void BTBTabInstallTapProbe(void) {

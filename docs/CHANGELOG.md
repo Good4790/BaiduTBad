@@ -469,3 +469,41 @@ y = 图标 minY - 5
 找不到图标时退回按钮 frame（日志会打 `(锚按钮)`）。日志文案：`[tab] 红点搭在图标右上角（5pt 交集）：消息@43,0(锚图标)`。
 
 产物：`BaiduTBad_1.4.1_RootHide.deb`。
+
+## 1.5.0 (2026-12-31) —— 我的页即刻挂载 + 顶栏(扫一扫/设置) + 关注粉丝吧 + 红点贴图标
+
+### 1. 我的页“加载太慢”的真因：页面被挂成了 0x0
+
+1.4.1 日志：`[my] 「我的」页已替换为原生页（FlutterView 0x0 已隐）`。
+页面尺寸取的是 `FlutterView.frame`，而 Flutter 引擎刚建出视图时 frame 是 `0x0`
+（真正的 375x729 是稍后才赋的），于是原生页挂成 0x0、看不见，要等下一次 `didMoveToWindow`
+再挂一次才“慢慢出现”。
+
+修法（两条一起上）：
+- 尺寸改用**宿主 VC 的 `view.bounds`**，不再依赖 FlutterView 的 frame；
+- 点中「我的」（`tabBar:didSelectItem:`）时**立刻**挂载，并先把 `selectedIndex` 摆到该项
+  （didSelect 早于 selectedIndex 更新）。Flutter 引擎起来要几百 ms，等它起来再挂必然有空白期。
+
+### 2. 补齐用户卡区域
+
+- 左上角 扫一扫 → `TBCQRCodeScannerViewController`
+- 右上角 设置 → `TBCSettingViewController`
+- 头像下一行：`关注 xx   粉丝 xx   吧 xx`（数字 14pt 半粗、标签 11pt 灰）
+  数据取 `TBCPersonalInfoManager.cachedProfile` / `personalInfoModel.profile`，
+  逐字段试 `followNum|followCount|concernNum` / `fansNum|fansCount` / `forumNum|forumnum|forumCount`
+  及 `profile.user.*`；取不到显示 `-`，日志打 `[my] 统计数据 …（profile=类名）`
+
+### 3. 红点：1.4.1 反而更远的原因
+
+1.4.1 日志 `消息@265,0(锚按钮)` —— 按钮里没找到图标，走到了按钮兜底分支，
+而兜底公式写成了 `按钮 maxX - 5`（漏减红点自身宽度），比 1.4.0 的 `maxX - 16 - 2 = 252` 更靠右。
+
+本版锚点优先级 + 最终位置：
+1. 按钮内 `UIImageView`（尺寸 8..40 才算图标，避免抓到整宽的背景图）→ 用它自己的 rect；
+2. 否则用 `UITabBarButtonLabel` 反推：图标框 = `(label.midX - 13, label.minY - 28, 26, 26)`；
+3. 最后才用按钮几何框 `(按钮 midX - 13, 按钮 minY + 2, 26, 26)`。
+
+三种情况统一按 `x = 图标 maxX - 5`、`y = 图标 minY - 5`（与图标 5pt 交集，搭在角上）。
+日志会标锚点来源：`(锚图标)` / `(锚图标(label反推))` / `(锚图标(几何))`。
+
+产物：`BaiduTBad_1.5.0_RootHide.deb`。

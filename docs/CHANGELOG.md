@@ -256,3 +256,36 @@ item 对象还是原来那些，`UITabBarController` 的 item→VC 映射不受�
   标签 `[probe] 窗口视图树`。原生还是 Flutter（出现 `FlutterView` 就说明这页不是 ObjC 渲染）一眼可判。
 
 产物：`BaiduTBad_1.2.6_RootHide.deb`（57,228 字节）。1.2.5 归入 `archive/`。
+
+## 1.2.7 (2026-12-31) —— 底栏定位到「五等分槽位里的第 3 槽」，items 删除加诊断
+
+1.2.6 的日志（19:27:41 载入）第一次拿到了 **TBCTabBar 自己的布局真相**：
+
+```
+TBCTabBar 375x83@0,729
+  UITabBarButton 71x48@2,1     「首页」
+  UITabBarButton 71x48@77,1    「进吧」
+  UITabBarButton 71x48@152,1   「频道」   ← 中间那一槽
+  UITabBarButton 71x48@227,1   「消息」
+  UITabBarButton 71x48@302,1   「我的」
+```
+
+- 底栏是 **5 个等宽槽位（75pt 间距、按钮 71x48）**，「频道」不是浮动按钮，就是第 3 槽。
+  1.2.6 里我们把它 `hidden` 后，槽位仍然留着 → 中间一个洞，这就是「还没有排版」。
+- 1.2.6 的 `setItems:` 那条路**一声不响地失败了**（日志里既没有删除成功也没有异常），
+  说明它在某个守卫处提前 return：要么 `items` 读不到，要么下标对不上，要么 `setItems:` 抛异常被吞掉。
+- 顺带发现另一个坑：`[probe]` 的 3 次预算在启动时被 `选中 index=0` 连发几次全部吃光，
+  等他真的点「我的」时已经没预算了 —— 所以三轮日志里一次都没抓到「我的」页。
+
+### 本版
+
+1. `BTBTabDropBarItem` 全流程加诊断：先打 `items 诊断 bar=… items=N 按钮=M 按钮序=i item标题=[…]`，
+   再按标题校验下标；`TBCTabBar setItems:` 抛异常时打 reason，并**直接调用 `UITabBar` 的实现绕过它**
+   （`class_getMethodImplementation([UITabBar class], @selector(setItems:))`）；成功后 1.0s 再打一条
+   `[tab] 自查 bar=… items=N 按钮=M [标题@x(hid)]`，确认 TBCTabBar 没把项加回去。
+2. 等分兜底改成**只改横向**（x 与宽度），不再强改 71x48 → 94x83：
+   上一版按钮被拉宽但图标/文字留在原位，视觉上更糟。
+3. `[probe]` 改为「每个 index 只抓一次、最多 6 次」，且同一 index 重复选中直接跳过，
+   保证真正切到「我的」时还有预算。
+
+产物：`BaiduTBad_1.2.7_RootHide.deb`（59,404 字节）。1.2.6 归入 `archive/`。

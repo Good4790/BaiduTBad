@@ -60,6 +60,9 @@ static NSString *BTBTabLabelIn(UIView *v, int depth) {
     return nil;
 }
 
+@interface BTBTabBarVerify : NSObject
+@end
+
 static BOOL BTBTabBlockedText(NSString *t) {
     if (!t.length) return NO;
     if ([t isEqualToString:@"频道"]) return YES;
@@ -237,10 +240,11 @@ static void BTBTabRedistribute(UIView *bar) {
     [items sortUsingFunction:BTBTabByX context:NULL];   /* 按屏幕上的左右顺序重排，不按 subviews 顺序 */
     if (items.count < 2) return;
     CGFloat w = bar.bounds.size.width / (CGFloat)items.count;
-    CGFloat h = bar.bounds.size.height;
     for (NSUInteger i = 0; i < items.count; i++) {
         UIView *it = [items objectAtIndex:i];
-        CGRect target = CGRectMake(w * (CGFloat)i, it.frame.origin.y, w, h);
+        /* 只改横向：宽高是 UITabBar 自己给自己的（实测 71x48），
+           强行改成 94x83 会让按钮变宽但图标/文字仍留在旧位置，反而更像「没排版」 */
+        CGRect target = CGRectMake(w * (CGFloat)i, it.frame.origin.y, w, it.frame.size.height);
         if (CGRectEqualToRect(it.frame, target)) continue;   /* 相同就不写，避免再触发 layout */
         it.frame = target;
     }
@@ -262,12 +266,11 @@ static void BTBTabRedistribute(UIView *bar) {
    只隐藏 UITabBarButton 是没用的 —— UITabBar 每次 layout 都会重新摆 5 个按钮，
    洞留在原地，这正是 1.2.5 日志里"移除成功"但界面没排版的原因。 */
 static BOOL BTBTabDropBarItem(UIView *bar, UIView *button) {
-    if (!bar || ![bar respondsToSelector:@selector(items)] ||
-        ![bar respondsToSelector:@selector(setItems:)]) return NO;
+    if (!bar || ![bar respondsToSelector:@selector(items)]) return NO;
     NSArray *items = nil;
     @try { items = ((NSArray *(*)(id, SEL))objc_msgSend)(bar, @selector(items)); }
-    @catch (NSException *e) { return NO; }
-    if (![items isKindOfClass:[NSArray class]] || items.count < 2) return NO;
+    @catch (NSException *e) { BTBLogAlways(@"[tab] 读 items 异常：%@", e.reason); return NO; }
+    if (![items isKindOfClass:[NSArray class]]) return NO;
 
     NSMutableArray *btns = [NSMutableArray array];
     for (UIView *s in bar.subviews) {
@@ -275,42 +278,67 @@ static BOOL BTBTabDropBarItem(UIView *bar, UIView *button) {
             [btns addObject:s];
     }
     [btns sortUsingFunction:BTBTabByX context:NULL];
-    NSUInteger idx = [btns indexOfObjectIdenticalTo:button];
-    if (idx == NSNotFound || idx >= items.count) return NO;
 
-    /* 校验：先看这个下标上的 item 标题是不是「频道」，不是就按标题重新找，
-       防止按钮的左右顺序和 items 顺序不一致时误删了别的项。 */
+    NSMutableArray *titles = [NSMutableArray array];
+    for (id it in items) {
+        id t = nil;
+        @try { if ([it respondsToSelector:@selector(title)]) t = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title)); }
+        @catch (NSException *e) {}
+        [titles addObject:[t isKindOfClass:[NSString class]] ? t : @"-"];
+    }
+    NSUInteger idx = [btns indexOfObjectIdenticalTo:button];
+    BTBLogAlways(@"[tab] items 诊断 bar=%@ items=%lu 按钮=%lu 按钮序=%ld item标题=[%@]",
+                 NSStringFromClass([bar class]), (unsigned long)items.count,
+                 (unsigned long)btns.count, (long)(idx == NSNotFound ? -1 : (long)idx),
+                 [titles componentsJoinedByString:@","]);
+    if (items.count < 2 || idx == NSNotFound || idx >= items.count) return NO;
+
+    /* 校验：该下标上的 item 标题必须就是要删的那一项 */
     NSString *want = BTBTabLabelIn(button, 0);
-    NSString *got = nil;
-    @try {
-        id it = [items objectAtIndex:idx];
-        if ([it respondsToSelector:@selector(title)]) {
-            id t = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title));
-            if ([t isKindOfClass:[NSString class]]) got = t;
-        }
-    } @catch (NSException *e) {}
-    if (want.length && got.length && ![got isEqualToString:want]) {
-        NSUInteger alt = NSNotFound;
-        for (NSUInteger i = 0; i < items.count; i++) {
-            id it = [items objectAtIndex:i];
-            id t = nil;
-            @try { t = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title)); } @catch (NSException *e) {}
-            if ([t isKindOfClass:[NSString class]] && [(NSString *)t isEqualToString:want]) { alt = i; break; }
-        }
+    NSString *got = [titles objectAtIndex:idx];
+    if (want.length && got.length && ![got isEqualToString:want] && ![got isEqualToString:@"-"]) {
+        NSUInteger alt = [titles indexOfObject:want];
         if (alt == NSNotFound) return NO;
         BTBLogAlways(@"[tab] items 顺序与按钮不一致（第 %lu 项是「%@」），改删第 %lu 项「%@」",
-                     (unsigned long)idx, got ?: @"?", (unsigned long)alt, want);
+                     (unsigned long)idx, got, (unsigned long)alt, want);
         idx = alt;
     }
 
     NSMutableArray *nv = [items mutableCopy];
     [nv removeObjectAtIndex:idx];
-    @try { ((void(*)(id, SEL, NSArray *))objc_msgSend)(bar, @selector(setItems:), nv); }
-    @catch (NSException *e) { return NO; }
 
-    BTBLogAlways(@"[tab] 从 %@.items 移除第 %lu 项：%lu -> %lu 项（UIKit 自动等分）",
-                 NSStringFromClass([bar class]), (unsigned long)idx,
-                 (unsigned long)items.count, (unsigned long)nv.count);
+    /* 先走 TBCTabBar 自己的 setItems:；它很可能为了内部 config 校验而抛异常，
+       那就直接调用 UITabBar 的实现绕过去，让 UIKit 自己重排。 */
+    BOOL ok = NO;
+    @try {
+        ((void(*)(id, SEL, NSArray *))objc_msgSend)(bar, @selector(setItems:), nv);
+        ok = YES;
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[tab] %@ setItems: 抛异常：%@，改走 UITabBar 实现",
+                     NSStringFromClass([bar class]), e.reason);
+    }
+    if (!ok) {
+        SEL sel = @selector(setItems:);
+        IMP base = class_getMethodImplementation([UITabBar class], sel);
+        if (base) {
+            @try {
+                ((void(*)(id, SEL, NSArray *))base)(bar, sel, nv);
+                ok = YES;
+            } @catch (NSException *e) {
+                BTBLogAlways(@"[tab] UITabBar setItems: 也异常：%@", e.reason);
+            }
+        }
+    }
+    if (!ok) return NO;
+
+    NSArray *after = nil;
+    @try { after = ((NSArray *(*)(id, SEL))objc_msgSend)(bar, @selector(items)); } @catch (NSException *e) {}
+    BTBLogAlways(@"[tab] items 删除完成：%lu -> %lu 项（删「%@」，UIKit 自己等分）",
+                 (unsigned long)items.count,
+                 (unsigned long)([after isKindOfClass:[NSArray class]] ? after.count : 0),
+                 want ?: @"?");
+    [NSTimer scheduledTimerWithTimeInterval:1.0 target:[BTBTabBarVerify class]
+                                   selector:@selector(fire:) userInfo:nil repeats:NO];
     return YES;
 }
 
@@ -623,10 +651,11 @@ static void BTBProbeDump(UIView *v, int depth, NSUInteger *budget, NSMutableStri
 }
 @end
 
-static void BTBProbeScheduleDump(void) {
-    static int dumps = 0;
-    if (dumps >= 3) return;
-    dumps++;
+static void BTBProbeScheduleDump(NSUInteger idx) {
+    static NSMutableSet *done = nil;   /* 每个 index 只抓一次 */
+    if (!done) done = [NSMutableSet set];
+    if (done.count >= 6) return;
+    [done addObject:@(idx)];
     [NSTimer scheduledTimerWithTimeInterval:0.9 target:[BTBProbeDumpOnce class]
                                    selector:@selector(fire:) userInfo:nil repeats:NO];
 }
@@ -635,8 +664,11 @@ static IMP gBTBTabSelectOrig = NULL;
 
 static void btb_tab_selectIndex(id self, SEL _cmd, NSUInteger idx) {
     if (gBTBTabSelectOrig) ((void(*)(id, SEL, NSUInteger))gBTBTabSelectOrig)(self, _cmd, idx);
+    static NSUInteger last = (NSUInteger)-1;
+    if (idx == last) return;                     /* 启动期同一 index 会连发几次，别把预算吃光 */
+    last = idx;
     BTBLogAlways(@"[tab] 选中 index=%lu（%@）", (unsigned long)idx, NSStringFromClass([self class]));
-    BTBProbeScheduleDump();
+    BTBProbeScheduleDump(idx);
 }
 
 void BTBInstallSelectProbe(void) {
@@ -650,3 +682,48 @@ void BTBInstallSelectProbe(void) {
         method_setImplementation(m, (IMP)btb_tab_selectIndex);
     BTBLogAlways(@"[tab] 选中探针已装（TBCTabBarController setSelectedIndex:）");
 }
+
+#pragma mark - 删除后的自查（确认 TBCTabBar 没把项又加回来）
+
+@implementation BTBTabBarVerify
++ (void)fire:(NSTimer *)t {
+    [t invalidate];
+    UIWindow *win = nil;
+    @try {
+        id app = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("UIApplication"),
+                                                sel_registerName("sharedApplication"));
+        NSArray *wins = ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+        win = [wins firstObject];
+    } @catch (NSException *e) {}
+    UIView *bar = nil;
+    for (UIView *v in win.subviews) {
+        for (UIView *d in v.subviews) {
+            for (UIView *e in d.subviews) {
+                for (UIView *f in e.subviews) {
+                    if ([NSStringFromClass([f class]) rangeOfString:@"TabBar"].location != NSNotFound &&
+                        [f respondsToSelector:@selector(items)]) { bar = f; break; }
+                }
+                if (bar) break;
+            }
+            if (bar) break;
+        }
+        if (bar) break;
+    }
+    if (!bar) return;
+    NSArray *items = nil;
+    @try { items = ((NSArray *(*)(id, SEL))objc_msgSend)(bar, @selector(items)); } @catch (NSException *e) {}
+    NSMutableArray *btns = [NSMutableArray array];
+    NSMutableArray *names = [NSMutableArray array];
+    for (UIView *sv in bar.subviews) {
+        if ([NSStringFromClass([sv class]) rangeOfString:@"TabBarButton"].location == NSNotFound) continue;
+        [btns addObject:sv];
+        NSString *t = BTBTabLabelIn(sv, 0);
+        [names addObject:[NSString stringWithFormat:@"%@@%.0f%@", t ?: @"?", sv.frame.origin.x,
+                          sv.hidden ? @"(hid)" : @""]];
+    }
+    BTBLogAlways(@"[tab] 自查 bar=%@ items=%lu 按钮=%lu [%@]",
+                 NSStringFromClass([bar class]),
+                 (unsigned long)([items isKindOfClass:[NSArray class]] ? items.count : 0),
+                 (unsigned long)btns.count, [names componentsJoinedByString:@","]);
+}
+@end

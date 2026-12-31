@@ -1155,3 +1155,8 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
   修法：位移目标统一改成**整个 `nav.view`**（含自绘导航条，整页 1:1 跟手）；下层页改为插到 `nav.view.superview` 里、位于 `nav.view` 之下，并只用它的快照参与动画；手势 translation/velocity 改在 `window` 坐标系取（因为被位移的就是 gesture 的 view 本身）。
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
+
+## 1.9.5（回滚 push 钩子，修首页白屏）
+- 1.9.4 出包后首页白屏。真机日志里窗口出现**两层 `UITransitionView`**，其中一层只有空的 `UIDropShadowView`（没有 `UILayoutContainerView`），说明多出一个内容为空的模态/转场容器把首页盖住了；同时日志显示 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController -pushViewController:animated:` 两个钩子都装成功。
+- 根因：两次 `BTBSwizzleImp` 都作用在同一条选择子上。第二次（子类 `TBCNavigationController`）取到的"原方法"其实是第一次交换后的**我们自己的 IMP**，交换完成后 `btb_edge_pushViewController:animated:` 指向自己 → push 递归/导航栈被搞坏，多出空容器。
+- 处置：**移除**两处 push 钩子与对应空实现（二级页覆盖改由 `viewDidAppear` 钩子完成，它本来就会为每个出现的页面补挂）；同时加两道白屏兜底：`viewDidAppear` 与 0.3s 心跳里，若不在手势期却发现 `nav.view.transform.tx != 0` 就强制复位。

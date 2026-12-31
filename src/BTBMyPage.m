@@ -1220,7 +1220,7 @@ static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
 
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
-    BTBHandOverToHostGesture(nav);        /* 先关掉宿主那条交互式手势（不再早退） */
+    BTBHandOverToHostGesture(nav);                  /* 仅在下面用到时校验可见性 */        /* 先关掉宿主那条交互式手势（不再早退） */
     if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
         UIView *old = gBTBEdgeGesture.view;
         if (old) {
@@ -1271,7 +1271,6 @@ static void BTBMyPush(UIViewController *vc) {
 @interface UINavigationController (BTBMySwipe)
 @end
 @implementation UINavigationController (BTBMySwipe)
-- (void)btb_edge_pushViewController:(UIViewController *)vc animated:(BOOL)animated { }
 - (void)btb_reenableSwipe:(id)unused {
     BTBInstallEdgeBack(self);
 }
@@ -2119,13 +2118,6 @@ static void btb_uv_didMove_imp(id self, SEL _cmd) {
 - (void)btb_edge_viewDidAppear:(BOOL)animated;
 @end
 
-/* 任意页面 push 上来都补挂一次：覆盖全 App 的二级页 */
-static void btb_nav_push_imp(id self, SEL _cmd, UIViewController *vc, BOOL animated) {
-    [(UINavigationController *)self btb_edge_pushViewController:vc animated:animated];  /* 替换选择子 = 原实现 */
-    BTBInstallEdgeBack((UINavigationController *)self);
-    BTBMyUnstickNavState((UINavigationController *)self, @"push 完成");
-}
-
 static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
     [(UIViewController *)self btb_edge_viewDidAppear:animated];   /* 替换选择子 = 原实现 */
     UIWindow *w = ((UIViewController *)self).view.window;
@@ -2138,6 +2130,10 @@ static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
         if ([p isKindOfClass:[UINavigationController class]]) nav = (UINavigationController *)p;
     }
     if (nav && nav.view.window) {
+        if (!gAniReady && fabs(nav.view.transform.tx) > 0.5) {      /* 残留位移 → 白屏兜底 */
+            BTBLogAlways(@"[my] 右滑：发现残留位移 %.0f，已复位", nav.view.transform.tx);
+            nav.view.transform = CGAffineTransformIdentity;
+        }
         BTBMyUnstickNavState(nav, @"页面出现");
         BTBInstallEdgeBack(nav);            /* 有二级页就挂；栈深 1 也挂上，pop 时才用得到 */
     }
@@ -2331,6 +2327,10 @@ static void BTBMyDumpTree(UIView *root, NSString *tag, int maxNodes) {
     if (!n && [top isKindOfClass:[UINavigationController class]]) n = (UINavigationController *)top;
     if (!n || n.viewControllers.count < 2) return;
     BTBMyUnstickNavState(n, @"心跳");
+    if (!gAniReady && n.view && fabs(n.view.transform.tx) > 0.5) {
+        BTBLogAlways(@"[my] 右滑：心跳发现位移残留 %.0f（非手势期），强制复位", n.view.transform.tx);
+        n.view.transform = CGAffineTransformIdentity;
+    }
 }
 @end
 
@@ -2369,20 +2369,6 @@ void BTBInstallMyPageHooks(void) {
                                 NSSelectorFromString(@"btb_edge_viewDidAppear:"),
                                 (IMP)btb_edge_appear_imp);
         BTBLogAlways(@"[my] 右滑：UIViewController -viewDidAppear 钩子=%s", ok ? "ok" : "fail");
-    {
-        /* push 钩子：全 App 所有二级页面都补挂一次右滑 */
-        BOOL ok2 = BTBSwizzleImp([UINavigationController class], @selector(pushViewController:animated:),
-                                 NSSelectorFromString(@"btb_edge_pushViewController:animated:"),
-                                 (IMP)btb_nav_push_imp);
-        BTBLogAlways(@"[my] 右滑：UINavigationController -pushViewController:animated: 钩子=%s", ok2 ? "ok" : "fail");
-        Class tbcNav = NSClassFromString(@"TBCNavigationController");
-        if (tbcNav) {
-            BOOL ok3 = BTBSwizzleImp(tbcNav, @selector(pushViewController:animated:),
-                                     NSSelectorFromString(@"btb_edge_pushViewController:animated:"),
-                                     (IMP)btb_nav_push_imp);
-            BTBLogAlways(@"[my] 右滑：TBCNavigationController -pushViewController:animated: 钩子=%s", ok3 ? "ok" : "fail");
-        }
-    }
     }
     {
         BOOL ok = BTBSwizzleImp([UIScrollView class], @selector(didMoveToWindow),

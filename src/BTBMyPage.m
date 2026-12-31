@@ -180,6 +180,7 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid);
 static void BTBMyOpenProfileTab(NSString *uid, NSInteger tabIndex);
 static NSInteger BTBMyAttentionFansType(void);
 static UITabBarController *BTBFindTabController(void);
+extern char kBTBConcernPageKey;
 
 #pragma mark - 单个入口（图标在上、文字在下）
 
@@ -614,7 +615,7 @@ static UIViewController *BTBTopMostVC(void) {
  * 所以彻底不用系统那套：关掉 interactivePopGestureRecognizer，自己装一个屏幕左缘手势，
  * 只有「滑完了」才 pop（非交互式）。中途松手＝什么都不做，绝不会留下半截状态。 */
 /* 最像用户操作的退出：直接触发导航条左上角返回按钮的 action */
-static BOOL BTBInvokeBackButton(UIViewController *top) {
+static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
     if (!top) return NO;
     UIBarButtonItem *item = top.navigationItem.leftBarButtonItem;
     if (!item && top.navigationItem.leftBarButtonItems.count) {
@@ -676,6 +677,10 @@ static BOOL BTBInvokeBackButton(UIViewController *top) {
         BTBLogAlways(@"[my] 右滑：栈深 %lu，没有上一页", (unsigned long)n.viewControllers.count);
         return NO;
     }
+    if ([g isKindOfClass:[UIPanGestureRecognizer class]]) {
+        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:g.view];
+        if (fabs(t.x) < 8.0 || fabs(t.x) < fabs(t.y)) return NO;   /* 竖向滚动不抢 */
+    }
     if (n.transitionCoordinator) {
         BTBLogAlways(@"[my] 右滑：被转场挡住（transitionCoordinator 还在 → 上一段转场没收尾）");
         /* 卡住就自愈：0.8s 后仍然有转场挂者，说明真的死锁了，硬复位到根页（不动画，不会再产生转场） */
@@ -726,7 +731,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
      * 有 navigationViewDidClickBackButton:，吧列表有 onBack）在 pop 前后有自己的收尾动作，
      * 直接 popViewController 容易把它留在半初始化状态 —— 这很可能就是「滑完就锁死」的真凶。 */
     UIViewController *top = n.topViewController;
-    BOOL hostBack = BTBInvokeBackButton(top);
+    BOOL hostBack = NO;
     if (!hostBack && [top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
         hostBack = YES;
         [top performSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:") withObject:nil];
@@ -746,7 +751,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     } else {
         BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
                      t.x, v.x, (unsigned long)self.pendingDepth);
-        [n popViewControllerAnimated:YES];
+        @try {
+            [n popViewControllerAnimated:YES];
+            BTBLogAlways(@"[my] 右滑：pop 调用已返回");
+        } @catch (NSException *e) {
+            BTBLogAlways(@"[my] 右滑：pop 抛异常 %@ %@", e.name, e.reason);
+        }
     }
 }
 @end
@@ -757,24 +767,11 @@ static char kBTBEdgePanKey;
 static UIGestureRecognizer *gBTBEdgeGesture = nil;      /* 全局左缘手势（装在 window 上） */
 static BTBEdgeBackHandler *gBTBEdgeHandler = nil;
 
-/* 把页面里的滚动/翻页 pan 绑成「等左缘手势先失败」，
- * 否则左缘横拖会被页面自己的横向翻页吃掉，拖一半松手宿主就停在半截。 */
-static void BTBBindEdgePan(UIGestureRecognizer *edge) {
-    if (!edge) return;
-    UIWindow *w = [UIApplication sharedApplication].keyWindow;
-    if (!w) return;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
-    int guard = 0;
-    while (stack.count && guard++ < 1500) {
-        UIView *v = [stack lastObject];
-        [stack removeLastObject];
-        if ([v isKindOfClass:[UIScrollView class]]) {
-            UIPanGestureRecognizer *pan = ((UIScrollView *)v).panGestureRecognizer;
-            if (pan && pan != edge) [pan requireGestureRecognizerToFail:edge];
-        }
-        for (UIView *s in v.subviews) [stack addObject:s];
-    }
-}
+/* 1.8.2：删掉「让所有 UIScrollView 的 pan 等左缘手势先失败」这段。
+ * 它对整窗最多 1500 个 scrollView 做 requireGestureRecognizerToFail，
+ * 每进一个页面就更一次图，UIKit 会因此互相等待 —— 表现就是手势彻底收不到触摸、
+ * 页面像锁死一样。屏幕边缘手势本身在边缘区域就有优先级，不需要这种手术。 */
+static void BTBBindEdgePan(UIGestureRecognizer *edge) { (void)edge; }
 
 static void BTBInstallEdgeBackGlobal(UIWindow *window) {
     if (!window) return;
@@ -1136,6 +1133,8 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
         void *ret = NULL; [inv getReturnValue:&ret];
         id out = (__bridge id)ret;
         if (out) {
+            objc_setAssociatedObject(out, &kBTBConcernPageKey,
+                                     @((kind == BTBMyStatFans) ? 0 : 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             BTBLogAlways(@"[my] 点击 %@ → %@(type=%ld)",
                          kind == BTBMyStatFans ? @"粉丝" : @"关注",
                          NSStringFromClass([out class]), (long)type);
@@ -1717,6 +1716,60 @@ static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
 }
 @end
 
+/* ============ 关注页：TBCFollowContainer 两个状态按钮的归位 ============ */
+
+char kBTBConcernPageKey;
+
+/* 宿主 TBCFollowContainer 里同时放了「关注」和「已关注」两个按钮（57x28 同一位置），
+ * 正常应由 bindUserItem: 只显示一个；在「我关注的人」页两个都露出来了（实测 hid 全 0）。
+ * 结果：字叠在一起、边框颜色变成上层那个的蓝色，而且手指点到的是上层「关注」，
+ * 取消关注变成了再关注一次 —— 行也就不会消失。这里在每次 layout 后按页面性质归位。 */
+static UIViewController *BTBMyOwningVC(UIView *v) {
+    UIView *p = v;
+    int g = 0;
+    while (p && g++ < 30) {
+        UIResponder *r = p.nextResponder;
+        if ([r isKindOfClass:[UIViewController class]]) return (UIViewController *)r;
+        p = p.superview;
+    }
+    return nil;
+}
+
+static void BTBMyFixFollowContainer(UIView *c) {
+    UIButton *followBtn = nil, *alreadyBtn = nil;
+    for (UIView *s in c.subviews) {
+        if (![s isKindOfClass:[UIButton class]]) continue;
+        NSString *t = [(UIButton *)s titleForState:UIControlStateNormal];
+        if (!t.length) continue;
+        if ([t rangeOfString:@"已关注"].location != NSNotFound ||
+            [t rangeOfString:@"互相关注"].location != NSNotFound) alreadyBtn = (UIButton *)s;
+        else if ([t rangeOfString:@"关注"].location != NSNotFound) followBtn = (UIButton *)s;
+    }
+    if (!followBtn || !alreadyBtn) return;
+    UIViewController *vc = BTBMyOwningVC(c);
+    BOOL concern = [objc_getAssociatedObject(vc, &kBTBConcernPageKey) boolValue];
+    if (!concern) return;                              /* 粉丝页交给宿主自己管 */
+    if (!followBtn.hidden) {
+        followBtn.hidden = YES;
+        followBtn.alpha = 0.0;
+        BTBLogAlways(@"[my] 关注页按钮归位：隐藏「关注」，只留「已关注」（%@）", NSStringFromClass([c class]));
+    }
+    if (alreadyBtn.hidden || alreadyBtn.alpha < 0.05) {
+        alreadyBtn.hidden = NO;
+        alreadyBtn.alpha = 1.0;
+    }
+    [c bringSubviewToFront:alreadyBtn];
+}
+
+@interface UIView (BTBFollowContainerLayout)
+- (void)btb_follow_container_layout_orig;
+@end
+
+static void btb_follow_container_layout_imp(id self, SEL _cmd) {
+    [(UIView *)self btb_follow_container_layout_orig];
+    BTBMyFixFollowContainer((UIView *)self);
+}
+
 /* ============ 关注/粉丝页：类型自校准 + 现场取证 ============ */
 
 static void BTBMyCollectTexts(UIView *root, NSMutableString *out, int limit) {
@@ -1833,8 +1886,25 @@ static void BTBMyDumpTree(UIView *root, NSString *tag, int maxNodes) {
 }
 @end
 
+static void btb_uncaught_handler(NSException *e) {
+    @try {
+        BTBLogAlways(@"[crash] 未捕获异常 %@：%@\n%@",
+                     e.name, e.reason,
+                     [[e.callStackSymbols subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)18, e.callStackSymbols.count))]
+                      componentsJoinedByString:@"\n"]);
+    } @catch (NSException *x) { }
+}
+
 void BTBInstallMyPageHooks(void) {
+    NSSetUncaughtExceptionHandler(&btb_uncaught_handler);
     BTBMyInstallCountHooks();
+    {
+        Class fc = NSClassFromString(@"TBCFollowContainer");
+        BOOL ok = fc && BTBSwizzleImp(fc, @selector(layoutSubviews),
+                                      NSSelectorFromString(@"btb_follow_container_layout_orig"),
+                                      (IMP)btb_follow_container_layout_imp);
+        BTBLogAlways(@"[my] 关注容器 layout 钩子=%s", ok ? "ok" : "fail（该页按钮归位不可用）");
+    }
     {
         BOOL ok = BTBSwizzleImp([UIViewController class], @selector(viewDidAppear:),
                                 NSSelectorFromString(@"btb_edge_viewDidAppear:"),

@@ -926,6 +926,29 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
 
+## 1.8.2
+
+**1.8.1 真机日志给出的直接证据**（这版全部按证据改，不再猜）
+
+1. **按钮重叠的真身找到了。** `[tree]` dump 显示每个 cell 里是
+   `TBCFollowContainer 57x28` 里**同时叠了两个按钮**：`UIButton「已关注」57x28@0,0` 与 `UIButton「关注」57x28@0,0`。
+   「我的粉丝」页宿主正确地把「已关注」`hidden=1` 只留「关注」；而**「我关注的人」页两个都 `hidden=0`**，
+   于是字叠在一起、边框是上层那个的蓝色 —— 这正是你说的「两个状态的按钮重叠」和「边框颜色不正常」。
+   而且手指点到的是上层「关注」，**取消关注变成又关注一次，行自然不消失**（第 2 个问题的真因）。
+   → 1.8.2 接管 `TBCFollowContainer -layoutSubviews`：在「我关注的人」页每次布局后
+   `hidden+alpha` 掉「关注」按钮、恢复并 `bringSubviewToFront` 掉「已关注」按钮（只动显隐，不碰 frame）。
+   粉丝页不打标（`objc_setAssociatedObject` 标记只打在关注页），交回宿主自己管。
+2. **右滑「锁死」的嫌疑犯：`requireGestureRecognizerToFail` 的全窗手术。**
+   1.7.8 起为了让左缘拖拽不被页面横向 pan 吃掉，对整窗最多 1500 个 `UIScrollView.panGestureRecognizer`
+   做了 `requireGestureRecognizerToFail:`，而且每进一页就更一次图 —— UIKit 的手势依赖图会互相等待，
+   表现就是手指彻底收不到触摸（1.8.1 日志里 22:55:54 之后一条手势日志都没有，随后进程重启 pid 17047→17061）。
+   → 1.8.2 **整段删除**，屏幕边缘手势本来就对边缘触摸有优先级；`shouldBegin` 再加横向量判据
+   （`|dx|≥8` 且 `|dx|>|dy|`），纵向滚动完全不抢。
+3. 右滑路径不再伪造成 `sender` 去点宿主返回按钮（`BTBInvokeBackButton` 保留但不走，NSInvocation 传假 sender 有崩溃嫌疑），
+   只走 `navigationViewDidClickBackButton:` / `onBack`，都没有就 `popViewControllerAnimated:`，并给 pop 包了 @try 留痕。
+4. 新增 `[crash] 未捕获异常 …` 处理器，下一次真要崩，日志里直接有异常名 + 18 帧调用栈。
+
+
 ## 1.8.1
 
 **用户回传问题**：①关注/粉丝二级页还是搞反；②关注页「已关注」按钮两层字、边框颜色不对；③右滑还锁死。

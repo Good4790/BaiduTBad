@@ -108,6 +108,22 @@ __attribute__((constructor)) static void BTBInit(void) {
         /* NSURLConnection 走全局注册；NSURLSession 走上面的配置注入 */
         [NSURLProtocol registerClass:[BTBProtocol class]];
 
+        /* 类存在性自检：真机日志里一眼能看出「哪条路径的宿主类不在这版里」 */
+        {
+            NSArray *probe = @[@"TBCTabBarController", @"BBATabBarController", @"BBAMultiTabBar",
+                               @"BBAMultiTabItemView", @"TBCTabBar",
+                               @"TBCDynamicPersonalViewController", @"TBCRebornPersonalHomeViewController",
+                               @"TBCRebornPersonalTabController", @"TBCDynamicPersonalFunctionsView",
+                               @"TBCLegoTableViewController", @"TBCLegoIDL", @"TBCLegoBaseCardItem"];
+            NSMutableArray *exist = [NSMutableArray array];
+            NSMutableArray *missing = [NSMutableArray array];
+            for (NSString *nm in probe) {
+                if (NSClassFromString(nm)) [exist addObject:nm]; else [missing addObject:nm];
+            }
+            BTBLogAlways(@"[check] 存在：%@", [exist componentsJoinedByString:@","]);
+            BTBLogAlways(@"[check] 缺失：%@", [missing componentsJoinedByString:@","]);
+        }
+
         /* UI 侧：底栏去视频 Tab、我的页整形 */
         BTBInstallTabHooks();
         BTBInstallPersonalHooks();

@@ -47,3 +47,34 @@
 - 继承方法的钩子一律走 `class_addMethod` 覆盖，避免 `method_setImplementation` 改到
   `UITabBarController` / `UIView` 这类父类而影响整个 App。
 - 交付：`BaiduTBad_1.1.0_RootHide.deb`（41,384 字节）。1.0.0 的 deb 移到 `archive/`。
+
+## 1.2.0 (2026-12-31)
+
+**背景**：1.1.0 装机后用户实测「4 个任务一个都没生效」。回查 12.0.3 二进制得到确证：
+
+- `custom_grid`、`common_func_noraml`、`zone_info`、`my_collection`、`collection_entry`
+  在 `TBClient` 里 **0 命中**——1.0.0 沿用的「我的页入口字段白名单」在 12.0.3 已是死字段，
+  所以走 JSON 的那条主路径根本不可能生效。
+- 我的页入口体系在 12.0.3 变成 **Lego 卡片**（`TBCLegoIDL` / `TBCLegoBaseCardItem -initWithJsonData:`，
+  协议侧 `Lego.DataRes` 带 `page_id/page_prop/lego` 字段），不再是 `TBCDynamicPersonalFunctionsView`
+  里那几个固定 `*Item`。
+- 底栏也不保证是「`UITabBarController` 的 viewControllers」形态：`TBCTabBarController` 自带
+  `tbcTabBar`(=`TBCTabBar`)、`myTabBtn`、`jumpToVideoTab:`，另有 `BBAMultiTabBar`/`BBAMultiTabItemView`
+  这套手写 item 视图，只改 viewControllers 认不出「视频」时就等于什么都没做。
+
+### 改法：从「猜字段/猜类名」改成「运行时枚举 + 视图结构驱动」
+
+- `BTBInstallTabHooks`：先枚举进程内所有类，凡 UIViewController 且类名含 `TabBar`/`Tabbar` 的全挂
+  `viewDidLayoutSubviews` / `viewDidAppear:`；每次布局后
+  ① 数据层仍按 `viewControllers` 去「视频」（保留 1.1.0 逻辑，带重入保护）；
+  ② 视觉层在底栏区域按**文字含「视频」**找 item view，隐藏它并把同级 item 等分重排
+  （滚动的底栏同步 `contentSize`/`contentOffset`）；③ 认不出容器时按「精确文案=视频 且位于屏幕下部」兜底隐藏两层。
+- `BTBInstallPersonalHooks`：枚举所有类名含 `Personal` / `Profile` / `Mine` / `Lego` 的
+  UIViewController/UIView，全部挂 `viewDidLayoutSubviews` / `viewDidAppear:`（不再死磕 4 个类名）。
+- `BTBPersonal.m` 新增真正的版面改造：找到「我的帖子/我的收藏/浏览历史」三行与「创作中心」胶囊后，
+  记下胶囊 frame → 隐藏胶囊 → 把三行搬进该 frame 做一行三列（宽=胶囊宽/3，高=胶囊高），
+  行内改成图标在上、文字在下，并把「我的收藏」的 UIImage 复制给「我的帖子」（同款镂空图标）；
+  同容器内尺寸相近的其它同级行一并隐藏。表格/集合视图承载时只做隐藏并把原因写日志（无法改 cell 几何）。
+- 日志增强：启动时打印 `[check] 存在/缺失` 类清单、`[personal] 覆盖类：…`、`[tab] 视觉层钩子安装 …`；
+  `DebugLog=YES` 时把「我的」页视图树（≤420 节点，含类名/尺寸/文案）写进日志，便于下一轮定位。
+- 产物：`BaiduTBad_1.2.0_RootHide.deb`（48,792 字节）。1.1.0 的 deb 归入 `archive/`。

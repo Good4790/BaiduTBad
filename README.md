@@ -57,14 +57,21 @@ protobuf 具体删什么（字段号取自 `tieba-proto.js` 的 schema）：
 - `ThreadList` / `GeneralTabList`：`bannerList.app[].goods_info` / `app_list[].goods_info`
 
 
-## 界面精简（1.1.0 起）
+## 界面精简（1.2.0 起：运行时结构驱动）
 
-| 需求 | 落点 | 说明 |
+**1.1.0 为什么全失效（已确证）**：12.0.3 的 `TBClient` 里 `custom_grid` / `common_func_noraml` /
+`zone_info` / `my_collection` 全部 0 命中，靠 `/c/u/user/profile` 字段白名单改 JSON 打在了死字段上；
+「我的」页入口在 12.0.3 已转成 Lego 卡片（`TBCLegoIDL`、`TBCLegoBaseCardItem -initWithJsonData:`），
+底栏也不保证是 `UITabBarController.viewControllers` 形态（另有 `TBCTabBar`/`myTabBtn`/`BBAMultiTabBar`
+手写 item）。所以 1.2.0 改成不依赖字段名与固定类名的做法。
+
+| 需求 | 落点 | 做法 |
 | --- | --- | --- |
-| 底栏去掉「视频」并重排 | `src/BTBTabs.m` | 钩 `TBCTabBarController` 的 `setViewControllers:animated:` / `viewDidLoad` / `viewDidLayoutSubviews`，去掉后调宿主自己的 `layoutTabBarUI` 等重排方法 |
-| 「我的」页只留三个入口 | `src/BTBRewrite.m`（JSON）+ `src/BTBPersonal.m`（兜底） | 递归筛 `/c/u/user/profile` 的入口数组，白名单：我的帖子 → 我的收藏 → 浏览历史 |
-| 去掉创作中心胶囊 | 同上 | 删键名含 `creator` / `creation` / `create_center` 的字段；视图层再按「创作中心」文案兜底隐藏 |
-| 我的帖子沿用我的收藏的镂空图标 | 同上 | JSON 抄外观字段（icon/img/pic/style/color，排除 jump/link/scheme/href）；视图层直接复制 UIImage |
+| 底栏去掉「视频」并重排 | `src/BTBTabs.m` | 枚举所有 `TabBar` 命名的控制器挂布局钩子：①数据层按 `viewControllers` 去「视频」；②视觉层在底栏区域按文字找 item 隐藏并等分重排；③认不出容器时按「精确文案=视频 且在屏幕下部」隐藏两层 |
+| 「我的」页只留三入口 | `src/BTBPersonal.m` | 枚举类名含 `Personal/Profile/Mine/Lego` 的宿主，在其视图树里按文案找行；黑名单入口连同行隐藏 |
+| 去掉创作中心胶囊 | 同上 | 找到「创作中心」行 → 记下 frame → 隐藏 |
+| 三入口放到胶囊位置 | 同上 | 三行搬进胶囊 frame：宽=胶囊宽/3、高=胶囊高，图标在上文字在下；同容器内尺寸相近的旧行一并隐藏 |
+| 我的帖子同款镂空图标 | 同上 | 把「我的收藏」那行的 `UIImage` 直接赋给「我的帖子」的 `UIImageView` |
 
 配置（`/var/mobile/Library/Preferences/com.ps.baidutbad.plist`）：
 
@@ -73,8 +80,11 @@ protobuf 具体删什么（字段号取自 `tieba-proto.js` 的 schema）：
 | `Enabled` | YES | 总开关 |
 | `FilterVideoThread` | YES | 过滤信息流视频帖（1.0.0 行为） |
 | `HideVideoTab` | YES | 去掉底栏「视频」Tab |
-| `SlimPersonal` | YES | 「我的」页只留三个入口 + 去创作中心胶囊 |
-| `DebugLog` | NO | 详细日志（含「我的」页视图树采样） |
+| `SlimPersonal` | YES | 「我的」页只留三个入口 + 去胶囊 + 三列并排 |
+| `DebugLog` | NO | 详细日志；打开后会打印类存在性自检、覆盖类清单、「我的」页视图树采样（≤420 节点） |
+
+排查用日志关键字：`[check] 存在/缺失`、`[tab] 视觉层钩子安装`、`[tab] 视觉移除底栏项`、
+`[tab] 兜底隐藏底栏`、`[personal] 覆盖类`、`[personal] 第 N 轮整形`、`[personal] 三入口在表格/集合视图里`。
 
 ## 配置
 

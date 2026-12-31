@@ -1,3 +1,6 @@
 o/
 pkgwork/
 dist/*.deb
+tests/pb_test
+tests/dbg
+tests/dbg.c

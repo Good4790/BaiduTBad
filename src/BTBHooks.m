@@ -17,7 +17,8 @@ static void BTBSwizzle(Class cls, SEL orig, SEL repl, BOOL isClass) {
     if (m1 && m2) {
         method_exchangeImplementations(m1, m2);
     } else {
-        BTBLogAlways(@"[hook] swizzle 失败 %@", NSStringFromSelector(orig));
+        BTBLogAlways(@"[hook] swizzle 失败 %@ (原方法=%d 替换方法=%d isClass=%d)",
+                     NSStringFromSelector(orig), m1 != NULL, m2 != NULL, (int)isClass);
     }
 }
 

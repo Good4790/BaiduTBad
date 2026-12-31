@@ -185,6 +185,25 @@ static void BTBPPApply(id host, UIView *root) {
     NSInteger cnt = n ? n.integerValue : 0;
     if (cnt >= 2) return;
 
+    /* 每个宿主类首次进入时采样一遍文字，日志里能看到"我的"页实际的入口文案 */
+    static NSMutableSet *reported = nil;
+    if (!reported) reported = [NSMutableSet set];
+    if (![reported containsObject:hostName] && reported.count < 8) {
+        [reported addObject:hostName];
+        NSMutableArray *texts = [NSMutableArray array];
+        NSMutableArray *q = [NSMutableArray arrayWithObject:root];
+        NSUInteger g = 0;
+        while (q.count && g++ < 800 && texts.count < 40) {
+            UIView *v = q.firstObject;
+            [q removeObjectAtIndex:0];
+            NSString *t = BTBPPTextOf(v);
+            if (t.length && t.length <= 12) [texts addObject:t];
+            if (v.subviews.count) [q addObjectsFromArray:v.subviews];
+        }
+        BTBLogAlways(@"[personal] 进入 %@ 文字采样=[%@]", hostName,
+                     [texts componentsJoinedByString:@"|"]);
+    }
+
     BTBPPRows rows = {NULL, NULL, NULL, NULL};
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
     NSUInteger guard = 0;
@@ -303,7 +322,7 @@ static void BTBPPApply(id host, UIView *root) {
         if (container.clipsToBounds) container.clipsToBounds = NO;
     }
 
-    if (BTBDebugLog && !gBTBPPDumpedOnce) {
+    if (!gBTBPPDumpedOnce || BTBDebugLog) {
         gBTBPPDumpedOnce = YES;
         NSUInteger budget = 420;
         NSMutableString *out = [NSMutableString stringWithFormat:@"[personal] 视图树采样 host=%@ inTable=%d\n",

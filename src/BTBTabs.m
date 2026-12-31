@@ -69,8 +69,51 @@ static NSArray *BTBTabFilteredVCs(NSArray *vcs) {
 
 #pragma mark - 数据层
 
+static char kBTBTabReportKey;
+
+/* 每个底栏类首次进入时打一条结构日志：有多少项、每项标题是什么。
+   没有这条，就只能靠猜「视频」到底叫什么、在哪一层。 */
+static void BTBTabReport(id tb) {
+    if (objc_getAssociatedObject(tb, &kBTBTabReportKey)) return;
+    objc_setAssociatedObject(tb, &kBTBTabReportKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSMutableArray *titles = [NSMutableArray array];
+    if ([tb respondsToSelector:@selector(viewControllers)]) {
+        NSArray *vcs = ((NSArray *(*)(id, SEL))objc_msgSend)(tb, @selector(viewControllers));
+        for (id vc in vcs) {
+            NSString *t = nil;
+            @try { t = [vc tabBarItem].title; } @catch (NSException *e) {}
+            NSString *cn = NSStringFromClass([vc class]);
+            [titles addObject:[NSString stringWithFormat:@"%@(%@)", t ?: @"-", cn]];
+        }
+    }
+    NSMutableArray *barTexts = [NSMutableArray array];
+    UIView *v = [tb isKindOfClass:[UIViewController class]] ? ((UIViewController *)tb).view : nil;
+    if (v) {
+        NSMutableArray *q = [NSMutableArray arrayWithObject:v];
+        NSUInteger guard = 0;
+        while (q.count && guard++ < 600 && barTexts.count < 12) {
+            UIView *n = q.firstObject;
+            [q removeObjectAtIndex:0];
+            NSString *t = nil;
+            if ([n isKindOfClass:[UILabel class]]) t = ((UILabel *)n).text;
+            else if ([n isKindOfClass:[UIButton class]]) t = [((UIButton *)n) titleForState:UIControlStateNormal];
+            if (t.length) {
+                CGRect r = [n convertRect:n.bounds toView:v];
+                if (CGRectGetMidY(r) > v.bounds.size.height * 0.60)
+                    [barTexts addObject:t];
+            }
+            if (n.subviews.count) [q addObjectsFromArray:n.subviews];
+        }
+    }
+    BTBLogAlways(@"[tab] 结构 cls=%@ vcs=%lu [%@] 下部文字=[%@]",
+                 NSStringFromClass([tb class]), (unsigned long)titles.count,
+                 [titles componentsJoinedByString:@","],
+                 [barTexts componentsJoinedByString:@","]);
+}
+
 static void BTBTabApply(id tb) {
     if (!BTBHideVideoTab || !tb) return;
+    BTBTabReport(tb);
     if (![tb respondsToSelector:@selector(viewControllers)] ||
         ![tb respondsToSelector:@selector(setViewControllers:animated:)]) {
         if (!gBTBTabNotTabBarLogged) {

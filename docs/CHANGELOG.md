@@ -150,3 +150,29 @@ if (gBTBTabDepth > 0) return;    // ← 深度到这才置位，已经晚了
 - 重入深度依然在调用原实现之前置位、重入时连原实现一起跳过（双保险）。
 
 产物：`BaiduTBad_1.2.3_RootHide.deb`（51,888 字节）。1.2.2 归入 `archive/`。
+
+## 1.2.4 (2026-12-31)
+
+**1.2.3 的日志拿到了**（`<容器>/tmp/BaiduTBad.log`，镜像文件也在），关键事实：
+
+- 载入正常、无崩溃：`BaiduTBad 1.2.3 载入 pid=15240 … log=<容器>/tmp/BaiduTBad.log`
+- 类存在性自检：`[check] 存在：TBCTabBarController,BBATabBarController,BBAMultiTabBar,BBAMultiTabItemView,
+  TBCTabBar,TBCDynamicPersonalViewController,TBCRebornPersonal*,TBCDynamicPersonalFunctionsView,
+  TBCLegoTableViewController,TBCLegoIDL,TBCLegoBaseCardItem`，缺失项为空。
+- 钩子都装上了：`[tab] 视觉层钩子安装 6 个类 / 11 个方法`（含 `TBCTabBarController`、`UITabBarController`），
+  `[personal] 钩子安装 131 个类 / 158 个方法`。
+- 但整份日志里**没有任何一条 `[tab] 移除底栏项 / 视觉层移除 / 兜底隐藏`，也没有 `[personal] 第 N 轮整形`**
+  → 钩子跑了但**没找到锚点**（底栏里没有文本「视频」的可见 label，我的页里也没找到那三行的文案）。
+- 顺带暴露：`[hook] swizzle 失败 initWithConfiguration:delegate:delegateQueue:`（不影响已生效的两个工厂钩子），
+  日志现在会打出「原方法/替换方法是否存在」。
+
+### 本版只做取证（不盲改）
+
+- `[tab] 结构 cls=… vcs=N [标题(VC类名),…] 下部文字=[…]`：每个底栏类首次进入时打一条，
+  直接给出「底栏到底有几项、每项标题是什么、下部可见文字有哪些」。
+- `[personal] 进入 <类> 文字采样=[…]`：每个宿主类首次进入时采样最多 40 条短文案，
+  直接看到「我的」页真实入口叫法（我的帖子/我的收藏/浏览记录/浏览历史…）。
+- 「我的」页视图树采样改为即使没开 `DebugLog` 也会打一次（≤420 节点，含类名/尺寸/文案）。
+- swizzle 失败日志补上「原方法/替换方法/isClass」三个布尔。
+
+产物：`BaiduTBad_1.2.4_RootHide.deb`（53,512 字节）。1.2.3 归入 `archive/`。

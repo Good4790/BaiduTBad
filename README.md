@@ -7,7 +7,13 @@
 - 注入目标：只注入 `com.baidu.tieba`（Filter.Bundles 白名单）
 - 运行时日志：优先 `/var/mobile/Library/Logs/BaiduTBad.log`，贴吧沙盒写不进去时自动退到 `/var/tmp/BaiduTBad.log` 或 App 容器 tmp（载入那一行会打印实际路径）
 
-## 「我的」页 = Flutter（1.3.1 实测），因此 1.4.0 改为原生页顶替
+## 1.8.1 关键根因（2026-12-31）
+
+- 关注/粉丝 type 不再写死常量：首次进页前后台造 `type=0` 的实例、读标题（「我的粉丝」/「我关注的人」）反推真映射并缓存。
+- 去重归组从「同父容器/30% 重叠」改为「最近 `*Cell*` 祖先 + 同文案」，控件字优先保留；同时 dump 候选与整树取证。
+- 右滑：`UIScreenEdgePanGestureRecognizer` **不能挂 UIWindow**（系统手势闸门会吞触摸），改挂 `nav.view` / 根 VC 的 view。
+
+「我的」页 = Flutter（1.3.1 实测），因此 1.4.0 改为原生页顶替
 
 - 点击「我的」后窗口树：`UIViewControllerWrapperView 375x812 → UIView → FlutterView 375x729@0,0`，另加 `TBCTabBar 375x83@0,729`。
 - 结论：整页由 `App.framework` 的 Dart 侧（`flutter_assets/packages/personal_center`）绘制，

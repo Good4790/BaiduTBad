@@ -178,6 +178,7 @@ static UIViewController *BTBTopMostVC(void);
 static void BTBMyPush(UIViewController *vc);
 static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid);
 static void BTBMyOpenProfileTab(NSString *uid, NSInteger tabIndex);
+static NSInteger BTBMyAttentionFansType(void);
 static UITabBarController *BTBFindTabController(void);
 
 #pragma mark - 单个入口（图标在上、文字在下）
@@ -667,13 +668,28 @@ static BOOL BTBInvokeBackButton(UIViewController *top) {
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     UINavigationController *n = [self currentNav];
-    if (!n) return NO;
-    if (n.viewControllers.count < 2) return NO;
+    if (!n) {
+        BTBLogAlways(@"[my] 右滑：当前没有导航栈，忽略");
+        return NO;
+    }
+    if (n.viewControllers.count < 2) {
+        BTBLogAlways(@"[my] 右滑：栈深 %lu，没有上一页", (unsigned long)n.viewControllers.count);
+        return NO;
+    }
     if (n.transitionCoordinator) {
         BTBLogAlways(@"[my] 右滑：被转场挡住（transitionCoordinator 还在 → 上一段转场没收尾）");
         /* 卡住就自愈：0.8s 后仍然有转场挂者，说明真的死锁了，硬复位到根页（不动画，不会再产生转场） */
         [n performSelector:NSSelectorFromString(@"btb_unstickNav") withObject:nil afterDelay:0.8];
         return NO;
+    }
+    return YES;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
+    static int sProbe = 0;
+    CGPoint p = [t locationInView:g.view];
+    if (sProbe < 12 && p.x < 60) {
+        sProbe++;
+        BTBLogAlways(@"[my] 右滑：收到左缘触摸 x=%.0f view=%@", p.x, NSStringFromClass([g.view class]));
     }
     return YES;
 }
@@ -761,7 +777,17 @@ static void BTBBindEdgePan(UIGestureRecognizer *edge) {
 }
 
 static void BTBInstallEdgeBackGlobal(UIWindow *window) {
-    if (!window || gBTBEdgeGesture) return;
+    if (!window) return;
+    /* 已有手势但被摘掉（宿主重建视图）→ 重新挂到当前根视图上 */
+    if (gBTBEdgeGesture) {
+        if (gBTBEdgeGesture.view == nil) {
+            UIView *host = window.rootViewController.view ?: window;
+            [host addGestureRecognizer:gBTBEdgeGesture];
+            BTBLogAlways(@"[my] 右滑：手势被摘掉，已重新挂到 %@", NSStringFromClass([host class]));
+            BTBBindEdgePan(gBTBEdgeGesture);
+        }
+        return;
+    }
     BTBEdgeBackHandler *h = [[BTBEdgeBackHandler alloc] init];
     UIScreenEdgePanGestureRecognizer *p =
         [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:h action:@selector(handleEdgePan:)];
@@ -770,16 +796,28 @@ static void BTBInstallEdgeBackGlobal(UIWindow *window) {
     p.maximumNumberOfTouches = 1;
     p.cancelsTouchesInView = NO;
     p.delaysTouchesBegan = NO;
-    [window addGestureRecognizer:p];
+    /* 注意：不要挂到 UIWindow 上 —— 窗口上有系统的手势闸门（_UISystemGestureGate），
+     * 屏幕边缘手势挂在 window 上收不到触摸（1.8.0 实测一条手势日志都没有）。
+     * 挂到根视图控制器的 view 上才稳定，而且它不会被导航栈重建带走。 */
+    UIView *host = window.rootViewController.view ?: window;
+    [host addGestureRecognizer:p];
     gBTBEdgeHandler = h;
     gBTBEdgeGesture = p;
-    BTBLogAlways(@"[my] 右滑：左缘手势已装到 window（%@ %.0fx%.0f）",
-                 NSStringFromClass([window class]), window.bounds.size.width, window.bounds.size.height);
+    BTBLogAlways(@"[my] 右滑：左缘手势已装到 %@（%.0fx%.0f）",
+                 NSStringFromClass([host class]), host.bounds.size.width, host.bounds.size.height);
     BTBBindEdgePan(p);
 }
 
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
+    if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
+        UIView *old = gBTBEdgeGesture.view;
+        if (old) [old removeGestureRecognizer:gBTBEdgeGesture];
+        [nav.view addGestureRecognizer:gBTBEdgeGesture];
+        BTBLogAlways(@"[my] 右滑：手势搬到 %@ 的 view（1.7.8 实测这条路径能收到触摸）",
+                     NSStringFromClass([nav class]));
+        BTBBindEdgePan(gBTBEdgeGesture);
+    }
     if (!gBTBEdgeGesture) {
         UIWindow *w = nav.view.window;
         if (!w) w = [UIApplication sharedApplication].keyWindow;
@@ -864,6 +902,16 @@ static NSString *BTBMyTextOfView(UIView *v) {
     return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+static UIView *BTBMyCellAncestor(UIView *v) {
+    UIView *p = v;
+    int g = 0;
+    while (p && g++ < 10) {
+        if ([NSStringFromClass([p class]) rangeOfString:@"Cell" options:NSCaseInsensitiveSearch].location != NSNotFound) return p;
+        p = p.superview;
+    }
+    return nil;
+}
+
 static void BTBMyDedupeLabels(UIView *root) {
     if (!root) return;
     NSMutableArray *cands = [NSMutableArray array];
@@ -872,12 +920,27 @@ static void BTBMyDedupeLabels(UIView *root) {
     while (stack.count && guard++ < 4000) {
         UIView *v = [stack lastObject];
         [stack removeLastObject];
-        if (v.hidden || v.alpha < 0.05) continue;                       /* 已经不可见的不算 */
         if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]]) [cands addObject:v];
         for (UIView *s in v.subviews) [stack addObject:s];
     }
-    /* 「按钮自己的字」（UIButton 本身，或按钮内部的 titleLabel）绝不能隐藏：
-     * 1.7.8 就是把它当成重复项隐藏了，结果按钮变成一个空框。 */
+
+    /* 一次性把候选写进日志：下次真有重影，看这行就知道是哪两个对象 */
+    {
+        NSMutableArray *dump = [NSMutableArray array];
+        for (UIView *v in cands) {
+            NSString *t = BTBMyTextOfView(v);
+            if (!t.length) continue;
+            CGRect f = [v convertRect:v.bounds toView:root];
+            if (f.size.width < 6 || f.size.height < 6) continue;
+            [dump addObject:[NSString stringWithFormat:@"%@「%@」%.0f,%.0f %.0fx%.0f hid=%d a=%.2f",
+                             NSStringFromClass([v class]), t,
+                             f.origin.x, f.origin.y, f.size.width, f.size.height,
+                             (int)v.hidden, (double)v.alpha]];
+            if (dump.count >= 12) break;
+        }
+        if (dump.count) BTBLogAlways(@"[my] 去重候选：%@", [dump componentsJoinedByString:@" ｜ "]);
+    }
+
     #define BTB_MY_IS_CONTROL_TEXT(x) \
         (([x isKindOfClass:[UIButton class]]) || \
          ([x isKindOfClass:[UILabel class]] && [((UIView *)x).superview isKindOfClass:[UIControl class]]))
@@ -885,43 +948,39 @@ static void BTBMyDedupeLabels(UIView *root) {
     NSMutableArray *kept = [NSMutableArray array];
     NSInteger hidden = 0;
     for (UIView *v in cands) {
+        if (v.hidden || v.alpha < 0.05) continue;
         NSString *t = BTBMyTextOfView(v);
         if (!t.length) continue;
         CGRect f = [v convertRect:v.bounds toView:root];
-        if (f.size.width < 8 || f.size.height < 8) continue;
+        if (f.size.width < 6 || f.size.height < 6) continue;
+
+        UIView *cellV = BTBMyCellAncestor(v);
         UIView *same = nil;
         for (UIView *k in kept) {
             NSString *kt = BTBMyTextOfView(k);
             if (!kt.length || ![kt isEqualToString:t]) continue;
-            /* 判重复的两条路，命中任一即算：
-             * ① 同一个父容器里的同文案（宿主最爱这么干：往按钮容器里再 add 一个标签）
-             * ② 位置重叠 ≥ 较小者 30%（两层字只错半个字，交集往往不到 60%，1.7.7/1.7.9 就是被阈值卡住的） */
+            UIView *cellK = BTBMyCellAncestor(k);
+            BOOL sameCell = (cellV && cellV == cellK);
             CGRect kf = [k convertRect:k.bounds toView:root];
-            BOOL sameParent = (k.superview && k.superview == v.superview);
             BOOL overlap = CGRectIntersectsRect(kf, f) &&
                            CGRectIntersection(kf, f).size.width >= MIN(kf.size.width, f.size.width) * 0.3;
-            if (!sameParent && !overlap) continue;
+            BOOL sameParent = (k.superview && k.superview == v.superview);
+            if (!sameCell && !overlap && !sameParent) continue;
             same = k;
             break;
         }
         if (!same) { [kept addObject:v]; continue; }
-
-        BOOL vCtrl = BTB_MY_IS_CONTROL_TEXT(v);
-        BOOL kCtrl = BTB_MY_IS_CONTROL_TEXT(same);
-        UIView *drop = nil;
-        if (vCtrl && !kCtrl) drop = same;        /* 留按钮自己的字 */
-        else if (!vCtrl && kCtrl) drop = v;
-        else if (!vCtrl && !kCtrl) {
-            /* 两层都是普通标签：留蓝色分量高的（按钮里那层是蓝色） */
-            drop = (BTBMyBlueScore(v) > BTBMyBlueScore(same) + 0.05) ? same : v;
-        } else {
-            continue;                             /* 都是控件的字，不动 */
+        if (BTB_MY_IS_CONTROL_TEXT(v) && !BTB_MY_IS_CONTROL_TEXT(same)) same.hidden = YES, same.alpha = 0.0, [kept removeObjectIdenticalTo:same], [kept addObject:v], hidden++;
+        else if (!BTB_MY_IS_CONTROL_TEXT(v) && BTB_MY_IS_CONTROL_TEXT(same)) v.hidden = YES, v.alpha = 0.0, hidden++;
+        else if (!BTB_MY_IS_CONTROL_TEXT(v) && !BTB_MY_IS_CONTROL_TEXT(same)) {
+            UIView *keep = (BTBMyBlueScore(v) > BTBMyBlueScore(same) + 0.05) ? v : same;
+            UIView *drop = (keep == v) ? same : v;
+            drop.hidden = YES;
+            drop.alpha = 0.0;
+            if (drop == same) { [kept removeObjectIdenticalTo:same]; [kept addObject:keep]; }
+            hidden++;
         }
-        UIView *keep = (drop == v) ? same : v;
-        if (drop == same) { [kept removeObjectIdenticalTo:same]; [kept addObject:keep]; }
-        drop.hidden = YES;
-        drop.alpha = 0.0;
-        hidden++;
+        /* 双方都是控件的字：不动 */
     }
     #undef BTB_MY_IS_CONTROL_TEXT
     if (hidden) BTBLogAlways(@"[my] 去重：隐藏 %ld 个重复文案标签（%@）", (long)hidden, NSStringFromClass([root class]));
@@ -1066,7 +1125,9 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
         NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
         NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
         id obj = [c alloc], a1 = u;
-        NSInteger sex = 0, type = (kind == BTBMyStatFans) ? 0 : 1;   /* 实测：type=1 是「我关注的人」，type=0 是「我的粉丝」 */
+        NSInteger sex = 0;
+        NSInteger fansType = BTBMyAttentionFansType();
+        NSInteger type = (kind == BTBMyStatFans) ? fansType : (1 - fansType);
         inv.target = obj; inv.selector = sel;
         [inv setArgument:&a1 atIndex:2];
         [inv setArgument:&sex atIndex:3];
@@ -1079,6 +1140,7 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
                          kind == BTBMyStatFans ? @"粉丝" : @"关注",
                          NSStringFromClass([out class]), (long)type);
             BTBMyPush(out);
+            [out performSelector:NSSelectorFromString(@"btb_dumpTreeNow") withObject:nil afterDelay:1.2];
             /* 宿主会在 cell 刷新时再 add 一个同文案标签，按钮文字就叠在一起 —— 两次去重收尾 */
             [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:0.6];
             [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:1.5];
@@ -1652,6 +1714,122 @@ static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
 @implementation UIViewController (BTBMyDedupe)
 - (void)btb_dedupeNow {
     BTBMyDedupeLabels(self.view);
+}
+@end
+
+/* ============ 关注/粉丝页：类型自校准 + 现场取证 ============ */
+
+static void BTBMyCollectTexts(UIView *root, NSMutableString *out, int limit) {
+    if (!root || out.length > (NSUInteger)limit) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    int guard = 0, n = 0;
+    while (stack.count && guard++ < 600 && n < 400) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        NSString *t = nil;
+        if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+        else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+        else if ([v isKindOfClass:[UITextView class]]) t = ((UITextView *)v).text;
+        else if ([v isKindOfClass:[UINavigationBar class]]) {
+            UINavigationItem *it = ((UINavigationBar *)v).topItem;
+            if (it.title.length) t = it.title;
+        }
+        if (t.length) { [out appendFormat:@"%@|", t]; n++; }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+}
+
+/* 返回 1=粉丝页 0=关注页 -1=判断不了 */
+static NSInteger BTBMyAttentionKindOf(UIViewController *vc) {
+    NSMutableString *all = [NSMutableString string];
+    BTBMyCollectTexts(vc.view, all, 4000);
+    if (vc.title.length) [all appendFormat:@"|title:%@", vc.title];
+    UINavigationItem *item = vc.navigationItem;
+    if (item.title.length) [all appendFormat:@"|nav:%@", item.title];
+    if ([all containsString:@"我的粉丝"]) return 1;
+    if ([all containsString:@"我关注的人"]) return 0;
+    return -1;
+}
+
+static id BTBMyMakeAttention(NSInteger type, id user) {
+    Class c = NSClassFromString(@"TBCPersonAttentionViewController");
+    SEL sel = NSSelectorFromString(@"initWithUserID:userSex:type:");
+    if (!c || ![c instancesRespondToSelector:sel] || !user) return nil;
+    NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    id obj = [c alloc], a1 = user;
+    NSInteger sex = 0;
+    inv.target = obj; inv.selector = sel;
+    [inv setArgument:&a1 atIndex:2];
+    [inv setArgument:&sex atIndex:3];
+    [inv setArgument:&type atIndex:4];
+    [inv invoke];
+    void *ret = NULL; [inv getReturnValue:&ret];
+    return (__bridge id)ret;
+}
+
+/* 第一次进关注/粉丝页时，在后台造一个 type=0 的页、读它的标题，
+ * 判断「type 到底哪个值对应粉丝」，结果缓存。避免再猜常量。 */
+static NSInteger BTBMyAttentionFansType(void) {
+    static NSInteger cached = -2;
+    if (cached != -2) return cached;
+    cached = 0;                                  /* 兜底沿用旧假设 */
+    NSString *uid = nil;
+    Class mgr = NSClassFromString(@"SAPIMainManager");
+    if (mgr) {
+        id m = BTBCall0([mgr performSelector:NSSelectorFromString(@"sharedManager")], @"currentLoginModel");
+        uid = BTBMyKVC(m, @"uid");
+        if (!uid.length) uid = BTBMyKVC(m, @"uname");
+    }
+    id vcObj = uid.length ? BTBMyMakeAttention(0, uid) : nil;
+    if (vcObj) {
+        UIViewController *vc = (UIViewController *)vcObj;
+        [vc loadViewIfNeeded];
+        [vc beginAppearanceTransition:YES animated:NO];
+        [vc.view setNeedsLayout];
+        [vc.view layoutIfNeeded];
+        NSInteger k = BTBMyAttentionKindOf(vc);
+        [vc endAppearanceTransition];
+        if (k == 1) cached = 0;                  /* type=0 → 粉丝 */
+        else if (k == 0) cached = 1;             /* type=0 → 关注，那粉丝就是 1 */
+        BTBLogAlways(@"[my] 关注/粉丝校准：type=0 的页判定为 %@，所以 粉丝type=%ld 关注type=%ld",
+                     k == 1 ? @"粉丝" : (k == 0 ? @"关注" : @"未知"), (long)cached, (long)(1 - cached));
+    } else {
+        BTBLogAlways(@"[my] 关注/粉丝校准失败（页面造不出来），沿用 粉丝type=0");
+    }
+    return cached;
+}
+
+/* 一次性把视图树写进日志：真机上到底谁在画那两层字，看这一行 */
+static void BTBMyDumpTree(UIView *root, NSString *tag, int maxNodes) {
+    if (!root) return;
+    NSMutableString *sb = [NSMutableString stringWithFormat:@"\n[tree] %@ %@", tag, NSStringFromClass([root class])];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:@[root, @0]];
+    int n = 0;
+    while (stack.count && n++ < maxNodes) {
+        NSArray *pair = [stack lastObject];
+        [stack removeLastObject];
+        UIView *v = pair[0];
+        int d = [pair[1] intValue];
+        NSString *t = nil;
+        if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+        else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+        CGRect f = v.frame;
+        [sb appendFormat:@"\n%@%@ %.0fx%.0f@%.0f,%.0f%@%@",
+         [@"" stringByPaddingToLength:(NSUInteger)(d * 2) withString:@" " startingAtIndex:0],
+         NSStringFromClass([v class]), f.size.width, f.size.height, f.origin.x, f.origin.y,
+         v.hidden ? @" [hidden]" : @"", t.length ? [NSString stringWithFormat:@"「%@」", t] : @""];
+        for (UIView *s in v.subviews) [stack addObject:@[s, @(d + 1)]];
+    }
+    BTBLogAlways(@"%@", sb);
+}
+
+@interface UIViewController (BTBMyProbeTree)
+@end
+@implementation UIViewController (BTBMyProbeTree)
+- (void)btb_dumpTreeNow {
+    BTBMyDumpTree(self.view, NSStringFromClass([self class]), 90);
+    BTBLogAlways(@"[my] 页面判定=%@", BTBMyAttentionKindOf(self) == 1 ? @"粉丝" : (BTBMyAttentionKindOf(self) == 0 ? @"关注" : @"未知"));
 }
 @end
 

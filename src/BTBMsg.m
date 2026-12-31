@@ -166,7 +166,7 @@ static void BTBMsgSweepThrottled(UIView *root) {
     NSString *cn = NSStringFromClass([self class]);
     gBTBMsgPageVisible = ([cn rangeOfString:@"Message"].location != NSNotFound);
     if (!gBTBMsgPageVisible) return;
-    BTBMsgSweep(self);
+    BTBMsgSweep(((UIViewController *)self).view);
 }
 @end
 

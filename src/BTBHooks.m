@@ -90,7 +90,7 @@ static NSURLSessionConfiguration *BTBInjectConfig(NSURLSessionConfiguration *cfg
 __attribute__((constructor)) static void BTBInit(void) {
     @autoreleasepool {
         BTBLoadConfig();
-        BTBLogAlways(@"BaiduTBad %s 载入 pid=%d enabled=%d video=%d debug=%d bundle=%@ log=%@",
+        BTBLogBoot(@"BaiduTBad %s 载入 pid=%d enabled=%d video=%d debug=%d bundle=%@ log=%@",
                      BTB_VERSION_STR, (int)getpid(),
                      BTBEnabled ? 1 : 0, BTBFilterVideoThread ? 1 : 0, BTBDebugLog ? 1 : 0,
                      [[NSBundle mainBundle] bundleIdentifier], BTBLogPathNow());
@@ -130,8 +130,6 @@ __attribute__((constructor)) static void BTBInit(void) {
 
         /* UI 侧：底栏去视频 Tab、我的页整形 */
         BTBInstallTabHooks();
-        BTBInstallPersonalHooks();
-        BTBPPInstallClassHooks();
         BTBInstallMyPageHooks();
         BTBInstallMsgHooks();
         BTBInstallAdSettingHooks();

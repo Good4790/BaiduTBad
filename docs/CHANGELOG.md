@@ -1156,6 +1156,19 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
 
+## 2.0.0（2026-01-01）正式版
+
+**代码清点 / 冗余清除 / 日志关闭 / 质量规范**（功能与 1.9.8 一致，无行为变更）
+
+- 删除 `BTBPersonal.m`（524 行）与 `BTBPPClass.m`（321 行）：这是 1.3.x 时代「接管宿主 Flutter 我的页」的旧方案，1.4.0 起已被自建原生页整页顶替，真机日志里 `[pp]` 命中 0 次，`[personal]` 只剩空转的 items 整形。源码移入 `archive/legacy-src/` 备查，构建与 `constructor` 里的安装调用一并去掉。
+- 删除右滑返回的「自建跟手动画」整组死代码：`gAni*` 11 个全局状态、`BTBMySwipeTicker`、`BTBMySwipePrepare/Apply/Commit/Rollback/Reset/StartTicker/StopTicker`、`BTBInvokeBackButton`、空函数 `BTBBindEdgePan`、`UIScrollView -didMoveToWindow` 钩子。1.9.6 起右滑已交还宿主系统手势，这些代码不再有调用点。
+- 删除无调用的工具函数与变量：`BTBCallVoid4`、`BTBMyNumString`、`BTBMyCountText`、`BTBTabRedistribute`、`BTBTabPassAllowed`、`kBTBTabPassKey`、`gBTBTabVisualLogged`、`kBTBEdgeBackKey/kBTBEdgePanKey`、`kBTBTabBadgeGapKey`。
+- 配置变量归位：`BTBSlimPersonal`/`BTBHideVideoTab` 的定义从已删除文件搬回 `BTBRewrite.m`（同一份 plist 开关，语义不变）。
+- **日志默认全关**：新增 `BTBLogAll`（plist `LogAll`，默认 NO）。`BTBLogAlways`/`BTBLogEvent`/`BTBLog` 全部受它约束，正式版不再往 `tmp/BaiduTBad.log` 追加内容；只保留每次启动的**一行** `BTBLogBoot`（版本/pid/开关状态），便于确认 dylib 是否载入。排障时把 `LogAll` 置 YES 即可恢复全量日志。
+- 编译告警清零：`-Wall -Wextra` 下 0 warning（`-Wunused-function` 重新打开）。刻意的两处（`keyWindow/windows` 废弃、`performSelector` leak）用文件级 `#pragma clang diagnostic` 注明原因，不再是散落告警。
+- 源码规模：6,298 → 5,158 行；deb 124,412 → 112,448 字节。
+- `BTBMsg.m` 修掉一处类型不匹配（把 UIViewController 当 UIView 传给 sweep 函数，改为 `self.view`）。
+
 ## 1.9.8（2026-01-01）
 
 **「超级会员去广告」改为真开关：能开、能关、状态持久化**

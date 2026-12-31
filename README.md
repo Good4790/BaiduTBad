@@ -206,3 +206,7 @@ tests/pb_test.c    protobuf 规则自测（合成报文）
 1.9.6 恢复宿主 `fullscreenPopGestureRecognizer`（系统级正确：下层页/视差/触摸吞噬/多级返回），我们只补两件事：
 ① 宿主手势 `Cancelled` 时**同步**解卡（滑一半锁死的真身）；② 心跳兜底重开宿主手势，覆盖进吧→吧→帖子等深层页面。
 不再自绘位移（`popViewControllerAnimated:YES` 走系统转场）。
+
+### 2.0.0 正式版（代码清点版）
+功能与 1.9.8 一致，只做清理：删掉旧 Flutter 个人页模块（`BTBPersonal.m`/`BTBPPClass.m`，命中 0）与右滑自建动画整组死代码；未用函数/变量清零；
+日志默认全关（plist `LogAll` 打开才写，仅保留每次启动一行 `BTBLogBoot`）；`-Wall` 0 warning；源码 6,298 → 5,158 行。

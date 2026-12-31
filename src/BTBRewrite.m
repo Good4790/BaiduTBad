@@ -7,7 +7,10 @@
 
 BOOL BTBEnabled = YES;
 BOOL BTBFilterVideoThread = YES;
+BOOL BTBSlimPersonal = YES;
 BOOL BTBDebugLog = NO;
+BOOL BTBLogAll = NO;
+BOOL BTBHideVideoTab = YES;   /* 底栏去「频道」并重排 */
 
 #import <fcntl.h>
 #include <unistd.h>
@@ -139,6 +142,7 @@ void BTBLoadConfig(void) {
     if (prefs[@"Enabled"]) BTBEnabled = [prefs[@"Enabled"] boolValue];
     if (prefs[@"FilterVideoThread"]) BTBFilterVideoThread = [prefs[@"FilterVideoThread"] boolValue];
     if (prefs[@"DebugLog"]) BTBDebugLog = [prefs[@"DebugLog"] boolValue];
+    if (prefs[@"LogAll"]) BTBLogAll = [prefs[@"LogAll"] boolValue];
     if (prefs[@"HideVideoTab"]) BTBHideVideoTab = [prefs[@"HideVideoTab"] boolValue];
     if (prefs[@"SlimPersonal"]) BTBSlimPersonal = [prefs[@"SlimPersonal"] boolValue];
 }
@@ -177,6 +181,7 @@ void BTBLog(NSString *fmt, ...) {
 static int gBTBLogBudget = 24;
 
 void BTBLogEvent(NSString *fmt, ...) {
+    if (!BTBLogAll) return;
     BOOL write = BTBDebugLog;
     if (!write) {
         @synchronized ([BTBRewriteMarker class]) {
@@ -193,7 +198,18 @@ void BTBLogEvent(NSString *fmt, ...) {
 
 NSString *BTBLogPathNow(void) { return BTBLogPathString(); }
 
+/* 每次启动必定写一行"载入"（version/pid/开关状态），其余全部按 LogAll 开关走 */
+void BTBLogBoot(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    BTBWriteLog(s);
+}
+
+/* 正式版默认整条日志关闭：只有 plist 里 LogAll=YES 时才写（排障用） */
 void BTBLogAlways(NSString *fmt, ...) {
+    if (!BTBLogAll) return;
     va_list ap;
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];

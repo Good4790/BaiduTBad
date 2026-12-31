@@ -19,15 +19,13 @@
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
 
-BOOL BTBHideVideoTab = YES;
+
 
 static char kBTBTabLayoutOrigKey;
 static char kBTBTabAppearOrigKey;
-static char kBTBTabPassKey;
 static __thread int gBTBTabDepth = 0;
 static NSMutableArray *gBTBTabClasses = nil;
 static BOOL gBTBTabNotTabBarLogged = NO;
-static BOOL gBTBTabVisualLogged = NO;
 static IMP gBTBTabOrigSetVCs = NULL;
 
 #pragma mark - 判定与过滤
@@ -228,48 +226,11 @@ static NSComparisonResult BTBTabByX(id a, id b, void *ctx) {
     return NSOrderedSame;
 }
 
-static void BTBTabRedistribute(UIView *bar) {
-    NSMutableArray *items = [NSMutableArray array];
-    CGFloat barW = bar.bounds.size.width, barH = bar.bounds.size.height;
-    for (UIView *s in bar.subviews) {
-        if (s.hidden || s.alpha < 0.05) continue;
-        if (s.bounds.size.height < barH * 0.5) continue;
-        if (s.bounds.size.width < 10.0) continue;
-        /* 只认「单项」宽度的子视图：整条背景 / 容器宽接近底栏，混进来会被切成一格 */
-        if (s.frame.size.width > barW * 0.45) continue;
-        [items addObject:s];
-    }
-    [items sortUsingFunction:BTBTabByX context:NULL];   /* 按屏幕上的左右顺序重排，不按 subviews 顺序 */
-    if (items.count < 2) return;
-    CGFloat w = bar.bounds.size.width / (CGFloat)items.count;
-    for (NSUInteger i = 0; i < items.count; i++) {
-        UIView *it = [items objectAtIndex:i];
-        /* 只改横向：宽高是 UITabBar 自己给自己的（实测 71x48），
-           强行改成 94x83 会让按钮变宽但图标/文字仍留在旧位置，反而更像「没排版」 */
-        CGRect target = CGRectMake(w * (CGFloat)i, it.frame.origin.y, w, it.frame.size.height);
-        if (CGRectEqualToRect(it.frame, target)) continue;   /* 相同就不写，避免再触发 layout */
-        it.frame = target;
-    }
-    if ([bar isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)bar;
-        CGSize cs = bar.bounds.size;
-        if (!CGSizeEqualToSize(sv.contentSize, cs)) sv.contentSize = cs;
-        if (!CGPointEqualToPoint(sv.contentOffset, CGPointZero)) sv.contentOffset = CGPointZero;
-    }
-    if (!gBTBTabVisualLogged) {
-        gBTBTabVisualLogged = YES;
-        BTBLogAlways(@"[tab] 视觉层等分重排 %lu 项，单项宽 %.0f bar=%@",
-                     (unsigned long)items.count, w, NSStringFromClass([bar class]));
-    }
-}
-
-
 /* 真正的去项：UITabBar 自己的 items 数组删一项，UIKit 会自己把 4 项等分排好。
    只隐藏 UITabBarButton 是没用的 —— UITabBar 每次 layout 都会重新摆 5 个按钮，
    洞留在原地，这正是 1.2.5 日志里"移除成功"但界面没排版的原因。 */
 static BOOL gBTBTabItemsForbiddenLogged = NO;
 static BOOL gBTBTabBadgeLogged = NO;
-static char kBTBTabBadgeGapKey;
 
 /* UITabBar 被 UITabBarController 管理时，setItems: 会抛
    "Directly modifying a tab bar managed by a tab bar controller is not allowed."——
@@ -520,17 +481,6 @@ static void btb_tab_setVCs(id self, SEL _cmd, NSArray *vcs, BOOL animated) {
 }
 
 /* 每个控制器最多改造 2 轮 */
-static BOOL BTBTabPassAllowed(id host) {
-    if (![host isKindOfClass:[UIViewController class]]) return YES;
-    NSNumber *n = objc_getAssociatedObject(host, &kBTBTabPassKey);
-    NSInteger cnt = n ? n.integerValue : 0;
-    if (cnt >= 2) return NO;
-    objc_setAssociatedObject(host, &kBTBTabPassKey, @(cnt + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return YES;
-}
-
-
-
 static void btb_tab_layout(id self, SEL _cmd) {
     /* 关键：深度必须在「调用原实现之前」置位。
        1.2.1 把它放在原实现之后，宿主 viewDidLayoutSubviews 内部再触发一次布局时

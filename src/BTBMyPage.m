@@ -652,7 +652,8 @@ static BOOL gAniOwnBelow = NO;
 static CGRect gAniBelowFrame = {0};
 static CGFloat gAniW = 375.0;
 static CGFloat gAniDX = 0;
-static __unsafe_unretained UIView *gAniTarget = nil;   /* 真正被位移的那一层（导航容器内的顶层包装，避免被 wrapper 裁剪） */
+static __unsafe_unretained UIView *gAniTarget = nil;
+static __unsafe_unretained UIView *gAniSnap = nil;   /* 下层页的快照：动画只动快照，避免真实页面首帧渲染掉帧 */   /* 真正被位移的那一层（导航容器内的顶层包装，避免被 wrapper 裁剪） */
 static CADisplayLink *gAniLink = nil;
 
 @interface BTBMySwipeTicker : NSObject
@@ -665,8 +666,8 @@ static CADisplayLink *gAniLink = nil;
         CGFloat tx = gAniTop.view.transform.tx;
         if (fabs(tx - gAniDX) > 0.4) {         /* 被宿主 layout 抹掉/没贴上，立刻补 */
             gAniTop.view.transform = CGAffineTransformMakeTranslation(gAniDX, 0);
-            if (gAniBelow) gAniBelow.view.transform =
-                CGAffineTransformMakeTranslation(gAniDX * 0.28 - 0.28 * gAniW, 0);
+            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
+            if (bg) bg.transform = CGAffineTransformMakeTranslation(gAniDX * 0.28 - 0.28 * gAniW, 0);
         }
     } @catch (NSException *e) { }
 }
@@ -797,9 +798,11 @@ static void BTBMySwipeStopTicker(void) {
 
 static void BTBMySwipeReset(void) {
     @try { if (gAniTarget) gAniTarget.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
+    @try { if (gAniSnap) [gAniSnap removeFromSuperview]; } @catch (NSException *e) { }
     if (gAniOwnBelow && gAniBelow) {
         @try {
             UIView *bv = gAniBelow.view;
+            bv.transform = CGAffineTransformIdentity;
             if (bv.superview == gAniNav.view) [bv removeFromSuperview];
             bv.frame = gAniBelowFrame;
         } @catch (NSException *e) { }
@@ -838,6 +841,14 @@ static BOOL BTBMySwipePrepare(UINavigationController *n) {
             if (bv.superview) [bv removeFromSuperview];
             bv.frame = n.view.bounds;
             [n.view insertSubview:bv atIndex:0];
+            UIView *snap = [bv snapshotViewAfterScreenUpdates:YES];
+            if (snap) {                                  /* 只动快照：真实页面首帧渲染不掉帧 */
+                snap.frame = n.view.bounds;
+                NSUInteger idx = [n.view.subviews indexOfObject:bv];
+                [n.view insertSubview:snap atIndex:(idx == NSNotFound ? 0 : idx + 1)];
+                snap.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
+                gAniSnap = snap;
+            }
         }
         gAniReady = YES;
         return YES;
@@ -856,9 +867,10 @@ static void BTBMySwipeApply(CGFloat dx) {
     BTBMySwipeStartTicker();
     @try {
         (gAniTarget ?: gAniTop.view).transform = CGAffineTransformMakeTranslation(dx, 0);
-        if (gAniBelow) {
+        UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
+        if (bg) {
             CGFloat k = 0.28 * gAniW;
-            gAniBelow.view.transform = CGAffineTransformMakeTranslation(dx * 0.28 - k, 0);
+            bg.transform = CGAffineTransformMakeTranslation(dx * 0.28 - k, 0);
         }
     } @catch (NSException *e) { }
 }
@@ -874,12 +886,14 @@ static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
             target.transform = CGAffineTransformMakeTranslation(w, 0);
-            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
+            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
+            if (bg) bg.transform = CGAffineTransformIdentity;
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) {
         @try {
             target.transform = CGAffineTransformIdentity;
             top.view.transform = CGAffineTransformIdentity;
+            if (gAniSnap) { [gAniSnap removeFromSuperview]; gAniSnap = nil; }
             if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
             if (gAniOwnBelow && gAniBelow) {
                 UIView *bv = gAniBelow.view;
@@ -902,7 +916,8 @@ static void BTBMySwipeRollback(void) {
     [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
             target.transform = CGAffineTransformIdentity;
-            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
+            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
+            if (bg) bg.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) { BTBMySwipeReset(); }];
 }
@@ -1060,21 +1075,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 
     /* 先自己滑出去（这就是动画），动画结束后再让宿主/系统完成 pop(NO) */
     __unsafe_unretained id selfRef = self;
+    NSUInteger depthBefore = n.viewControllers.count;
     BTBMySwipeCommit(n, ^{
+        NSUInteger before = n.viewControllers.count;
         if (hostBack) {
             BTBLogAlways(@"[my] 右滑 → 动画结束，走宿主返回 %@（%@）", NSStringFromSelector(backSel), NSStringFromClass(top.class));
+            /* 关键：宿主的返回会自己再播一次转场动画 —— 必须关掉，否则用户看到"返回两次" */
+            BOOL anims = [UIView areAnimationsEnabled];
+            [UIView setAnimationsEnabled:NO];
             @try { ((void (*)(id, SEL, id))objc_msgSend)(top, backSel, nil); } @catch (NSException *e) { }
-        } else {
-            BTBLogAlways(@"[my] 右滑 → 动画结束，非交互 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
+            [UIView setAnimationsEnabled:anims];
         }
-        if (n.viewControllers.count >= 2) {
+        /* 宿主没动栈才由我们 pop；已经退了绝不二次 pop（否则一次滑退两层） */
+        if (n.viewControllers.count == before && n.viewControllers.count >= 2) {
+            BTBLogAlways(@"[my] 右滑 → 宿主未动栈，非交互 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
             @try {
                 id popped = [n popViewControllerAnimated:NO];
                 BTBLogAlways(@"[my] 右滑：pop(NO) 返回 %@（栈深=%lu）", popped ? NSStringFromClass([popped class]) : @"nil",
                              (unsigned long)n.viewControllers.count);
             } @catch (NSException *e) { }
+        } else {
+            BTBLogAlways(@"[my] 右滑：已完成返回（%lu → %lu），不再二次 pop",
+                         (unsigned long)depthBefore, (unsigned long)n.viewControllers.count);
         }
-        [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.4];
+        [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
     });
 }
 @end

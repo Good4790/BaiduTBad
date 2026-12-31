@@ -1126,3 +1126,9 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - 用户反馈 1.8.9「还是不跟手」。1.8.9 日志显示 transform 确实贴住了（`右滑跟踪 dx=72 贴上=72`），但 `顶层父=UIViewControllerWrapperView` —— 位移写在了 VC 自己的 view 上，而它被 `UIViewControllerWrapperView` 裁剪（该 wrapper 的 bounds 就等于页面尺寸），于是数值变了、画面一点没动。
 - 改为位移「页面 view 在导航容器内的**直接子视图祖先**」（即 `UINavigationTransitionView` 那一层，天然不裁剪、只包含当前页），并由 ticker 每帧校验重贴；若页面直接被 nav 容器持有则跳过跟手并记日志。
 - 新增一次性取证日志：`右滑：跟手层=<类>(<尺寸>) 页面层=<类>(<尺寸>) 父=<类>`，可直接确认位移层选对没有。
+
+## 1.9.1
+- 跟手已达标（1.9.0 日志 `右滑跟踪 dx=304 贴上=304 跟手层=UINavigationTransitionView`）。用户反馈两个新问题：
+  1. **返回后出现两次返回页面**：我们的 0.24s 滑出动画结束后又调了宿主 `onBack` / `navigationViewDidClickBackButton:`，宿主自己再播一次 pop 转场 → 第二段动画可见。修法：调用宿主返回时 `[UIView setAnimationsEnabled:NO]` 包起来（返回瞬间完成，不再二次转场），结束后恢复。
+  2. **下层页向左回弹掉帧**：动画对象是下层**真实页面**，它首次进入渲染管线，中途上屏会掉帧。修法：准备阶段对下层页 `snapshotViewAfterScreenUpdates:YES` 取快照，插在下层 page 之上、转场层之下（`insertSubview:atIndex:idx+1`），手势期间只移动**快照**；动画结束移除快照并把真实页面放回原 frame。
+- 防二次 pop：pop 前比对调用前后 `viewControllers.count`，宿主已动栈就绝不再 pop（否则一次滑动退两层）。

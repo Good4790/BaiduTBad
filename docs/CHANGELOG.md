@@ -1106,3 +1106,12 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - 解卡时机前移到「用户一动手」：`gestureRecognizerShouldBegin` 与 `Began` 里先清残留（尝试右滑 / 手势开始），不必等心跳。
 - 解卡后再次强制 `fullscreenPopGestureRecognizer.enabled = NO`，避免 `resumePopGesture`/`configPopGesture` 把宿主交互式手势放回来又造出取消中间态。
 - 解卡日志限流 2s（1.8.6 日志里 isPopping 常态为 1，每 1.5s 刷一条无意义）。
+
+## 1.8.8
+- 用户反馈 1.8.7「右滑返回一点动画都没有」：1.8.7 走的是 `navigationViewDidClickBackButton:` / `popViewControllerAnimated:NO` 的**非交互 pop**，画面瞬间切换。日志证据：`右滑 → 走宿主返回（栈深=1 …）` 后无任何转场。
+- 改为**自建跟手动画**（仍不碰 UIKit 交互式转场，所以不会再有取消中间态）：
+  - `Began`：把栈内下一层页面的 view `loadViewIfNeeded` 后 `insertSubview:atIndex:0` 垫在导航容器最底层，当前页置顶；
+  - `Changed`：当前页 `transform = translation(dx)` 跟手，下层按 0.28W 缓慢归位（原生观感）；
+  - `Ended`：`dx > 0.33W` 或 `vx > 500(且 dx>30)` 判为通过 → `UIView` 0.24s easeOut 把当前页滑到 W、下层归零，动画结束后再 `popViewControllerAnimated:NO`（跳变被动画遮住）；否则 0.2s 回弹。
+  - 成功后仍先走宿主的 `navigationViewDidClickBackButton:` / `onBack`（页面自己收尾），并保留 `verifyBack:` 兜底。
+  - 0.25s 去抖、`BTBMyUnstickNavState`（尝试右滑/手势开始/pop 前）全部保留。

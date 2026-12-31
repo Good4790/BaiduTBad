@@ -752,6 +752,108 @@ static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
 }
 
 /* 宿主返回没生效（栈没变）就兜底 pop 一次 */
+
+/* ---------- 自建跟手返回动画（不依赖 UIKit 交互式转场，不会有取消中间态） ---------- */
+static __unsafe_unretained UINavigationController *gAniNav = nil;
+static __unsafe_unretained UIViewController *gAniTop = nil;
+static __unsafe_unretained UIViewController *gAniBelow = nil;
+static BOOL gAniReady = NO;
+static BOOL gAniOwnBelow = NO;
+static CGRect gAniBelowFrame = {0};
+static CGFloat gAniW = 375.0;
+
+static void BTBMySwipeReset(void) {
+    @try { if (gAniTop) gAniTop.view.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
+    if (gAniOwnBelow && gAniBelow) {
+        @try {
+            UIView *bv = gAniBelow.view;
+            if (bv.superview == gAniNav.view) [bv removeFromSuperview];
+            bv.frame = gAniBelowFrame;
+        } @catch (NSException *e) { }
+    }
+    gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
+}
+
+/* 准备：把下一层页面的 view 垫在当前页下面，当前页跟着手指位移 */
+static BOOL BTBMySwipePrepare(UINavigationController *n) {
+    if (!n || n.viewControllers.count < 2) return NO;
+    if (gAniReady && gAniNav == n) return YES;
+    if (gAniReady) BTBMySwipeReset();
+    UIViewController *top = n.topViewController;
+    UIViewController *below = n.viewControllers[n.viewControllers.count - 2];
+    if (!top || !below || top == below) return NO;
+    @try {
+        [below loadViewIfNeeded];
+        UIView *bv = below.view;
+        UIView *tv = top.view;
+        if (!bv || !tv || tv.superview == nil) return NO;
+        gAniW = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
+        gAniNav = n; gAniTop = top; gAniBelow = below;
+        gAniOwnBelow = (bv.superview != n.view);
+        gAniBelowFrame = bv.frame;
+        if (gAniOwnBelow) {
+            if (bv.superview) [bv removeFromSuperview];
+            bv.frame = n.view.bounds;
+            [n.view insertSubview:bv atIndex:0];
+        }
+        gAniReady = YES;
+        return YES;
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 右滑动画准备异常 %@", e.reason);
+        BTBMySwipeReset();
+        return NO;
+    }
+}
+
+static void BTBMySwipeApply(CGFloat dx) {
+    if (!gAniReady || !gAniTop) return;
+    if (dx < 0) dx = 0;
+    if (dx > gAniW) dx = gAniW;
+    @try {
+        gAniTop.view.transform = CGAffineTransformMakeTranslation(dx, 0);
+        if (gAniBelow) {
+            CGFloat k = 0.28 * gAniW;
+            gAniBelow.view.transform = CGAffineTransformMakeTranslation(dx * 0.28 - k, 0);
+        }
+    } @catch (NSException *e) { }
+}
+
+/* 完成：自己把当前页滑出去（动画），动画结束再真正 pop(NO)，用户看不到跳变 */
+static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
+    if (!gAniReady || gAniNav != n) { if (done) done(); return; }
+    UIViewController *top = gAniTop;
+    CGFloat w = gAniW;
+    [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        @try {
+            top.view.transform = CGAffineTransformMakeTranslation(w, 0);
+            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
+        } @catch (NSException *e) { }
+    } completion:^(BOOL finished) {
+        @try {
+            top.view.transform = CGAffineTransformIdentity;
+            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
+            if (gAniOwnBelow && gAniBelow) {
+                UIView *bv = gAniBelow.view;
+                if (bv.superview == n.view) [bv removeFromSuperview];
+                bv.frame = gAniBelowFrame;
+            }
+        } @catch (NSException *e) { }
+        gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
+        if (done) done();
+    }];
+}
+
+static void BTBMySwipeRollback(void) {
+    if (!gAniReady) return;
+    UIViewController *top = gAniTop;
+    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        @try {
+            top.view.transform = CGAffineTransformIdentity;
+            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
+        } @catch (NSException *e) { }
+    } completion:^(BOOL finished) { BTBMySwipeReset(); }];
+}
+
 - (void)verifyBack:(id)unused {
     UINavigationController *n = self.pendingNav;
     if (!n) return;
@@ -834,94 +936,86 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     return NO;
 }
 - (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
-    if (g.state == UIGestureRecognizerStateBegan) {
+    UIGestureRecognizerState st = g.state;
+    if (st == UIGestureRecognizerStateBegan) {
         CGPoint t0 = [g translationInView:g.view];
         self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
         UINavigationController *bn = [self navOfGesture:g] ?: [self currentNav];
         BTBMyUnstickNavState(bn, @"手势开始");
         BTBMyLogNav(bn, @"手势开始");
-        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s）",
-                     NSStringFromClass([g class]), t0.x, t0.y, self.verticalSession ? " 竖向，忽略" : "");
+        BOOL prep = (!self.verticalSession && bn && bn.viewControllers.count >= 2) ? BTBMySwipePrepare(bn) : NO;
+        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s 跟手=%s）",
+                     NSStringFromClass([g class]), t0.x, t0.y,
+                     self.verticalSession ? " 竖向，忽略" : "", prep ? "就绪" : "无");
         return;
     }
-    if (g.state != UIGestureRecognizerStateEnded) return;
-    if (self.verticalSession) return;      /* 竖向拖动不当作返回 */
+    if (st == UIGestureRecognizerStateChanged) {
+        if (self.verticalSession) return;
+        UINavigationController *cn = gAniReady ? gAniNav : ([self navOfGesture:g] ?: [self currentNav]);
+        if (!cn || cn.viewControllers.count < 2) return;
+        if (!gAniReady || gAniNav != cn) {
+            if (!BTBMySwipePrepare(cn)) return;
+            BTBLogAlways(@"[my] 右滑：跟手延迟就绪（%@）", NSStringFromClass([cn class]));
+        }
+        BTBMySwipeApply([g translationInView:g.view].x);
+        return;
+    }
+    if (st == UIGestureRecognizerStateCancelled || st == UIGestureRecognizerStateFailed) {
+        BTBMySwipeRollback();
+        return;
+    }
+    if (st != UIGestureRecognizerStateEnded) return;
+    if (self.verticalSession) { BTBMySwipeRollback(); return; }
     UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
-    if (!n || n.viewControllers.count < 2) return;
+    if (!n || n.viewControllers.count < 2) { BTBMySwipeRollback(); return; }
     CGPoint t = [g translationInView:g.view];
     CGPoint v = [g velocityInView:g.view];
-    /* 只有滑够了才动：横向位移 60pt 以上，或甩得够快 */
-    if (t.x < 60.0 && v.x < 450.0) {
-        BTBLogAlways(@"[my] 右滑未达阈值，忽略（dx=%.0f vx=%.0f）", t.x, v.x);
-        return;
-    }
-    /* 连滑去抖：0.9s 内同一 nav 只允许一次 pop（两次叠一起会把底栏/转场搞乱） */
+    CGFloat w = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
+    BOOL complete = (t.x > w * 0.33) || (v.x > 500.0 && t.x > 30.0);
+    BTBLogAlways(@"[my] 右滑：松手 dx=%.0f vx=%.0f 判=%@", t.x, v.x, complete ? @"通过" : @"回弹");
+
     static CFAbsoluteTime gLastPop = 0;
     static __unsafe_unretained UINavigationController *gLastNav = nil;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (n == gLastNav && now - gLastPop < 0.25) {
         BTBLogAlways(@"[my] 右滑：0.25s 内重复触发，忽略");
+        BTBMySwipeRollback();
         return;
     }
-    gLastPop = now; gLastNav = n;
+    if (!complete) { BTBMySwipeRollback(); return; }
 
-    /* 优先走「宿主自己的返回逻辑」：自绘导航条的页面（个人主页容器 TBCRebornPersonalTabController
-     * 有 navigationViewDidClickBackButton:，吧列表有 onBack）在 pop 前后有自己的收尾动作，
-     * 直接 popViewController 容易把它留在半初始化状态 —— 这很可能就是「滑完就锁死」的真凶。 */
-    UIViewController *top = n.topViewController;
-    BOOL hostBack = NO;
-    if (!hostBack && [top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
-        hostBack = YES;
-        [top performSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:") withObject:nil];
-        BTBLogAlways(@"[my] 右滑 → 走 navigationViewDidClickBackButton:（%@）", NSStringFromClass([top class]));
-    }
-    if (!hostBack && [top respondsToSelector:NSSelectorFromString(@"onBack")]) {
-        hostBack = YES;
-        [top performSelector:NSSelectorFromString(@"onBack") withObject:nil];
-        BTBLogAlways(@"[my] 右滑 → 走 onBack（%@）", NSStringFromClass([top class]));
-    }
+    gLastPop = now; gLastNav = n;
     self.pendingDepth = (NSInteger)n.viewControllers.count;
     self.pendingNav = n;
-    if (hostBack) {
-        BTBLogAlways(@"[my] 右滑 → 走宿主返回（栈深=%lu dx=%.0f vx=%.0f）",
-                     (unsigned long)self.pendingDepth, t.x, v.x);
-        [self performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
-    } else {
-        BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
-                     t.x, v.x, (unsigned long)self.pendingDepth);
-        BTBMyLogNav(n, @"pop 前");
-        BTBMyUnstickNavState(n, @"pop 前");
-        @try {
-            id popped = [n popViewControllerAnimated:YES];
-            if (!popped) {
-                BTBLogAlways(@"[my] 右滑：pop 返回 nil，清标志后重试（isPopping=%d isPopAnimating=%d）",
-                             (int)BTBMyBool(n, @"isPopping"), (int)BTBMyBool(n, @"isPopAnimating"));
-                BTBMySetBool(n, @"setIsPopping:", NO);
-                BTBMySetBool(n, @"setIsPopAnimating:", NO);
-                if ([n respondsToSelector:NSSelectorFromString(@"popViewControllerAnimated:isPopping:")]) {
-                    NSMethodSignature *sig = [n methodSignatureForSelector:NSSelectorFromString(@"popViewControllerAnimated:isPopping:")];
-                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                    inv.target = n; inv.selector = NSSelectorFromString(@"popViewControllerAnimated:isPopping:");
-                    BOOL a1 = YES, a2 = NO;
-                    [inv setArgument:&a1 atIndex:2];
-                    [inv setArgument:&a2 atIndex:3];
-                    [inv invoke];
-                    void *r = NULL; [inv getReturnValue:&r];
-                    popped = (__bridge id)r;
-                    BTBLogAlways(@"[my] 右滑：两参数 pop 返回 %@（栈深=%lu）",
-                                 popped ? NSStringFromClass([popped class]) : @"nil", (unsigned long)n.viewControllers.count);
-                }
-                if (!popped && n.viewControllers.count > 1) {
-                    BTBLogAlways(@"[my] 右滑：还在栈里，走宿主 popToRootViewControllerAnimated:");
-                    @try { [n popToRootViewControllerAnimated:NO]; } @catch (NSException *e) { }
-                    BTBLogAlways(@"[my] 右滑：popToRoot 后栈深=%lu", (unsigned long)n.viewControllers.count);
-                }
-            }
-            BTBLogAlways(@"[my] 右滑：pop 调用已返回");
-        } @catch (NSException *e) {
-            BTBLogAlways(@"[my] 右滑：pop 抛异常 %@ %@", e.name, e.reason);
-        }
+    BTBMyUnstickNavState(n, @"pop 前");
+
+    UIViewController *top = n.topViewController;
+    BOOL hostBack = NO;
+    SEL backSel = NULL;
+    if ([top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
+        hostBack = YES; backSel = NSSelectorFromString(@"navigationViewDidClickBackButton:");
+    } else if ([top respondsToSelector:NSSelectorFromString(@"onBack")]) {
+        hostBack = YES; backSel = NSSelectorFromString(@"onBack");
     }
+
+    /* 先自己滑出去（这就是动画），动画结束后再让宿主/系统完成 pop(NO) */
+    __unsafe_unretained id selfRef = self;
+    BTBMySwipeCommit(n, ^{
+        if (hostBack) {
+            BTBLogAlways(@"[my] 右滑 → 动画结束，走宿主返回 %@（%@）", NSStringFromSelector(backSel), NSStringFromClass(top.class));
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(top, backSel, nil); } @catch (NSException *e) { }
+        } else {
+            BTBLogAlways(@"[my] 右滑 → 动画结束，非交互 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
+        }
+        if (n.viewControllers.count >= 2) {
+            @try {
+                id popped = [n popViewControllerAnimated:NO];
+                BTBLogAlways(@"[my] 右滑：pop(NO) 返回 %@（栈深=%lu）", popped ? NSStringFromClass([popped class]) : @"nil",
+                             (unsigned long)n.viewControllers.count);
+            } @catch (NSException *e) { }
+        }
+        [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.4];
+    });
 }
 @end
 

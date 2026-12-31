@@ -289,3 +289,29 @@ TBCTabBar 375x83@0,729
    保证真正切到「我的」时还有预算。
 
 产物：`BaiduTBad_1.2.7_RootHide.deb`（59,404 字节）。1.2.6 归入 `archive/`。
+
+## 1.2.8 (2026-12-31) —— items 走不通（UIKit 明确禁止），改接管 TBCTabBar 的 layoutSubviews
+
+1.2.7 的诊断日志把最后一块拼图给出来了：
+
+```
+[tab] items 诊断 bar=TBCTabBar items=5 按钮=5 按钮序=2 item标题=[首页,进吧,频道,消息,我的]
+[tab] TBCTabBar setItems: 抛异常：Directly modifying a tab bar managed by a tab bar controller is not allowed.
+[tab] UITabBar setItems: 也异常：Directly modifying a tab bar managed by a tab bar controller is not allowed.
+```
+
+- **`setItems:` 这条路是死的**：只要 bar 挂在 UITabBarController 上，UIKit 就拒绝，
+  连直接调用 `UITabBar` 自己的 IMP 也一样被拦。所以 1.2.6 的「静默失败」不是我们的 bug，是系统硬限制。
+- 底栏真实几何：5 个按钮各 71x48，按 75pt 间距摆在 5 个槽位里，`频道` 在第 3 槽（x=152）。
+- 1.2.6/1.2.7 的等分把按钮拉成 94x48，但 UITabBarButton 内部的图标/文字不会跟着重新居中
+  （实测 label 仍停在 x=25），所以看上去"变宽了但没排版"。
+
+### 改法
+
+1. 放弃 `setItems:`，只记录一次「禁止改 items」。
+2. 接管 `TBCTabBar -layoutSubviews`：**每次布局之后**隐藏「频道」按钮，并把其余可见按钮的**中心**
+   摆到 `底栏宽 / 可见数` 的各槽位中心，**按钮自身尺寸保持 71x48 不变**（图标/文字因此在按钮内居中）。
+   因为是在 layout 之后立刻施加，UIKit 再也盖不回去，不需要靠定时器反复修补。
+3. `BTBTabVisualApply` 里也同步改成槽位重排，不再调用拉宽版本。
+
+产物：`BaiduTBad_1.2.8_RootHide.deb`（58,968 字节）。1.2.7 归入 `archive/`。

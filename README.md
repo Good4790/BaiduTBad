@@ -118,3 +118,20 @@ src/BTBProtocol.m  NSURLProtocol 子类 + 内部会话 delegate
 src/BTBHooks.m     NSURLSession 钩子注入 protocolClasses、构造入口
 tests/pb_test.c    protobuf 规则自测（合成报文）
 ```
+
+## 逆向分析存档（analysis/）
+
+贴吧 App 12.0.3 的解包与逆向分析结果都在 [`analysis/`](analysis/)：
+
+- `analysis/docs/01_应用架构与源码结构.md`：包结构、Frameworks、内嵌广告 SDK、**Flutter 模块清单**、从二进制还原的源码目录树
+- `analysis/docs/02_页面地图.md`：首页 / 吧页 / 帖子详情 / 视频直播 / 个人中心 / 消息 / 搜索 / 设置 / H5 各页的控制器与数据来源
+- `analysis/docs/03_网络与接口清单.md`：网络栈、468 条接口分组、**本插件 19 条规则在 12.0.3 的存活情况**
+- `analysis/docs/04_protobuf协议.md`：`.tbclient` schema（741 个消息）、`FrsPage`/`PbPage` 关键字段、**lpx 字段 ↔ 12.0.3 字段对照**
+- `analysis/docs/05_广告面与插件对照.md`：8 类广告面、规则逐条体检、建议新增的规则、覆盖不到的场景
+- `analysis/docs/06_类名词术语表.md`：前缀体系 + 枢纽类速查
+- `analysis/dump/`：类清单（13,201 类 / 169,913 选择子，gz 存放）、接口清单、protobuf 字段表、中文文案、源码路径
+
+结论摘要：`frs/page`、`threadlist`、`pb/page`、`generalTabList`、`sync`、`profile`、`hotforum` 仍在；
+`getFeedAd`、`adBid`、`getForumAlbum`、`getInterestClassList` 在 12.0.3 已消失；广告主入口改为
+`/c/f/frs/getadlist`（`GetADList.DataRes.ad_list`）与 `FrsPage.Adkiller.ad_list`；
+吧详情/吧入口/个人中心是 Flutter 页面，网络走 Dart 自己的 socket，进程内 `NSURLProtocol` 覆盖不到。

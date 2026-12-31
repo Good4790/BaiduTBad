@@ -926,6 +926,27 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
 
+## 1.8.3
+
+**1.8.2 真机日志的结论（这次是定位到具体一行代码）**
+
+关注页按钮已解决（`[tree]` 里 `UIButton「关注」[hidden] alpha=0`，只剩「已关注」）。剩下右滑：日志里
+`[my] 右滑：收到左缘触摸` 出现了 **10 次**（x=8/9/32/35/37/40/42），但 **`[my] 右滑：手势开始` 一次都没有**，
+也没有任何 `shouldBegin` 分支日志 —— 说明手势被 `gestureRecognizerShouldBegin:` 里一条**静默 `return NO`** 挡掉了：
+
+1.8.2 为了不抢纵向滚动，在 shouldBegin 里用 `translationInView` 做阈值（`|dx|≥8`）。
+但**屏幕边缘手势被问到 shouldBegin 时 translation 往往还是 0**，于是每一次都在这里返回 NO 且不留日志，
+表现就是「右滑完全没反应、像锁死」。进程没崩（日志持续到 23:11:38），与你描述一致。
+
+**改法**
+
+1. **删掉 shouldBegin 里的 translation 阈值**，只在「兜底 pan」上按起手点判位置；方向判定挪到
+   `Began`（`|dy| > |dx|*1.6` 记为竖向会话）与 `Ended`（竖向会话直接返回，不 pop）。
+2. 新增**兜底手势**：`UIPanGestureRecognizer`，`shouldReceiveTouch` 记起手 x，只有起手 `x ≤ 28pt`
+   才在 `shouldBegin` 放行。边缘手势万一被系统拦下，兜底 pan 仍能完成右滑。
+3. `shouldBegin` 的每个分支、`Began`、`pop` 调用前后都留日志（`shouldBegin 通过（类名 栈深=N）`）。
+
+
 ## 1.8.2
 
 **1.8.1 真机日志给出的直接证据**（这版全部按证据改，不再猜）

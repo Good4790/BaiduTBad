@@ -647,6 +647,8 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
 @property (nonatomic, weak) UINavigationController *nav;
 @property (nonatomic, weak) UINavigationController *pendingNav;
 @property (nonatomic, assign) NSInteger pendingDepth;
+@property (nonatomic, assign) CGFloat touchStartX;
+@property (nonatomic, assign) BOOL verticalSession;
 @end
 
 @implementation BTBEdgeBackHandler
@@ -677,21 +679,23 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
         BTBLogAlways(@"[my] 右滑：栈深 %lu，没有上一页", (unsigned long)n.viewControllers.count);
         return NO;
     }
-    if ([g isKindOfClass:[UIPanGestureRecognizer class]]) {
-        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:g.view];
-        if (fabs(t.x) < 8.0 || fabs(t.x) < fabs(t.y)) return NO;   /* 竖向滚动不抢 */
-    }
+    /* 注意：不要在 shouldBegin 里用 translation 做阈值 —— 边缘手势被问到 shouldBegin 时
+     * translation 往往还是 0，一条都会失败（1.8.2 实测：收到触摸 10 次，0 次进入 Began）。
+     * 方向判定放到 Began / Ended 里做。 */
+    if (![g isKindOfClass:[UIScreenEdgePanGestureRecognizer class]] && self.touchStartX > 28.0) return NO;   /* 兜底 pan：只认靠左缘起手 */
     if (n.transitionCoordinator) {
         BTBLogAlways(@"[my] 右滑：被转场挡住（transitionCoordinator 还在 → 上一段转场没收尾）");
         /* 卡住就自愈：0.8s 后仍然有转场挂者，说明真的死锁了，硬复位到根页（不动画，不会再产生转场） */
         [n performSelector:NSSelectorFromString(@"btb_unstickNav") withObject:nil afterDelay:0.8];
         return NO;
     }
+    BTBLogAlways(@"[my] 右滑：shouldBegin 通过（%@ 栈深=%lu）", NSStringFromClass([g class]), (unsigned long)n.viewControllers.count);
     return YES;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
     static int sProbe = 0;
     CGPoint p = [t locationInView:g.view];
+    if (![g isKindOfClass:[UIScreenEdgePanGestureRecognizer class]]) self.touchStartX = p.x;
     if (sProbe < 12 && p.x < 60) {
         sProbe++;
         BTBLogAlways(@"[my] 右滑：收到左缘触摸 x=%.0f view=%@", p.x, NSStringFromClass([g.view class]));
@@ -704,10 +708,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 }
 - (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {
-        BTBLogAlways(@"[my] 右滑：手势开始");
+        CGPoint t0 = [g translationInView:g.view];
+        self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
+        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s）",
+                     NSStringFromClass([g class]), t0.x, t0.y, self.verticalSession ? " 竖向，忽略" : "");
         return;
     }
     if (g.state != UIGestureRecognizerStateEnded) return;
+    if (self.verticalSession) return;      /* 竖向拖动不当作返回 */
     UINavigationController *n = [self currentNav];
     if (!n || n.viewControllers.count < 2) return;
     CGPoint t = [g translationInView:g.view];
@@ -764,7 +772,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 static char kBTBEdgeBackKey;
 static char kBTBEdgePanKey;
 
-static UIGestureRecognizer *gBTBEdgeGesture = nil;      /* 全局左缘手势（装在 window 上） */
+static UIGestureRecognizer *gBTBEdgeGesture = nil;      /* 全局左缘手势 */
+static UIGestureRecognizer *gBTBEdgePan2 = nil;         /* 兜底：靠左缘起手的普通 pan */
 static BTBEdgeBackHandler *gBTBEdgeHandler = nil;
 
 /* 1.8.2：删掉「让所有 UIScrollView 的 pan 等左缘手势先失败」这段。
@@ -780,6 +789,7 @@ static void BTBInstallEdgeBackGlobal(UIWindow *window) {
         if (gBTBEdgeGesture.view == nil) {
             UIView *host = window.rootViewController.view ?: window;
             [host addGestureRecognizer:gBTBEdgeGesture];
+            if (gBTBEdgePan2 && gBTBEdgePan2.view == nil) [host addGestureRecognizer:gBTBEdgePan2];
             BTBLogAlways(@"[my] 右滑：手势被摘掉，已重新挂到 %@", NSStringFromClass([host class]));
             BTBBindEdgePan(gBTBEdgeGesture);
         }
@@ -798,6 +808,15 @@ static void BTBInstallEdgeBackGlobal(UIWindow *window) {
      * 挂到根视图控制器的 view 上才稳定，而且它不会被导航栈重建带走。 */
     UIView *host = window.rootViewController.view ?: window;
     [host addGestureRecognizer:p];
+    /* 兜底手势：边缘手势万一系统不放行，普通 pan 只在离左缘 ≤28pt 起手时接管 */
+    BTBEdgeBackHandler *h2 = [[BTBEdgeBackHandler alloc] init];
+    UIPanGestureRecognizer *p2 = [[UIPanGestureRecognizer alloc] initWithTarget:h2 action:@selector(handleEdgePan:)];
+    p2.delegate = h2;
+    p2.maximumNumberOfTouches = 1;
+    p2.cancelsTouchesInView = NO;
+    p2.delaysTouchesBegan = NO;
+    [host addGestureRecognizer:p2];
+    gBTBEdgePan2 = p2;
     gBTBEdgeHandler = h;
     gBTBEdgeGesture = p;
     BTBLogAlways(@"[my] 右滑：左缘手势已装到 %@（%.0fx%.0f）",
@@ -809,8 +828,12 @@ static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
     if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
         UIView *old = gBTBEdgeGesture.view;
-        if (old) [old removeGestureRecognizer:gBTBEdgeGesture];
+        if (old) {
+            [old removeGestureRecognizer:gBTBEdgeGesture];
+            if (gBTBEdgePan2) [old removeGestureRecognizer:gBTBEdgePan2];
+        }
         [nav.view addGestureRecognizer:gBTBEdgeGesture];
+        if (gBTBEdgePan2) [nav.view addGestureRecognizer:gBTBEdgePan2];
         BTBLogAlways(@"[my] 右滑：手势搬到 %@ 的 view（1.7.8 实测这条路径能收到触摸）",
                      NSStringFromClass([nav class]));
         BTBBindEdgePan(gBTBEdgeGesture);

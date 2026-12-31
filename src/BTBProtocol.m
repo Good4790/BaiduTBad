@@ -38,7 +38,10 @@ static NSString *const kBTBHandledKey = @"com.ps.baidutbad.handled";
     NSURL *url = request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return NO;
-    return BTBRuleForURL(url) != BTBRuleNone;
+    BTBRule r = BTBRuleForURL(url);
+    if (r == BTBRuleNone) return NO;
+    if (!BTBCloseADRuleAllowed(r)) return NO;   /* 广告设置里关掉「超级会员去广告」→ 广告类请求整条放行 */
+    return YES;
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {

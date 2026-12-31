@@ -30,6 +30,43 @@ static BTBAdVoidIdFn gOrigDSPCellSetObject = NULL;
 static BTBAdVoidIdFn gOrigAutoCellSetObject = NULL;
 static BTBAdVoidIdIdFn gOrigDidSelect = NULL;
 
+#pragma mark - 开关状态（可开可关，默认开）
+
+static NSString *const kBTBCloseADKey = @"BTBCloseADOn";
+
+BOOL BTBCloseADOn(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kBTBCloseADKey];
+    return v ? [v boolValue] : YES;
+}
+
+void BTBSetCloseADOn(BOOL on) {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kBTBCloseADKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    BTBLogAlways(@"[ad] 超级会员去广告 = %@（已持久化）", on ? @"开" : @"关");
+}
+
+/* 关掉这个开关时，广告类请求整条放行（不再改写、不再拦截），真正做到能开能关 */
+BOOL BTBCloseADRuleAllowed(BTBRule rule) {
+    if (BTBCloseADOn()) return YES;
+    switch (rule) {
+        case BTBRuleProtoFrsPage:
+        case BTBRuleProtoGetFeedAd:
+        case BTBRuleProtoAdBid:
+        case BTBRuleProtoPbPageOld:
+        case BTBRuleProtoPbPageList:
+        case BTBRuleProtoPersonalized:
+        case BTBRuleProtoThreadList:
+        case BTBRuleProtoGeneralTab:
+        case BTBRuleFrsBottom:
+        case BTBRuleSidebarHome:
+        case BTBRuleBlockJSON:
+        case BTBRuleBlockHost:
+            return NO;
+        default:
+            return YES;
+    }
+}
+
 #pragma mark - 小工具
 
 static BOOL BTBAdResponds(id o, NSString *sel) {
@@ -84,15 +121,14 @@ static void BTBAdForceOn(UIView *cell, NSString *tag) {
     if (!cell) return;
     UISwitch *sw = BTBAdFindSwitch(cell, 0);
     if (!sw) sw = (UISwitch *)BTBAdValue(cell, @"switchBtn");
-    BOOL changed = NO;
-    if ([sw isKindOfClass:[UISwitch class]] && !sw.isOn) {
-        [sw setOn:YES animated:NO];
-        changed = YES;
+    BOOL want = BTBCloseADOn();
+    if ([sw isKindOfClass:[UISwitch class]] && sw.isOn != want) {
+        [sw setOn:want animated:NO];
     }
     /* 模型层（字段名已从 dump 确认：TBCVipCloseADItem.closeAdIsOpen） */
     id model = BTBAdValue(cell, @"closeModel");
     if (model) {
-        BTBAdSetBool(model, @"closeAdIsOpen", YES);
+        BTBAdSetBool(model, @"closeAdIsOpen", want);
         BTBAdSetBool(model, @"closeAdVipClose", NO);   /* 这一位是"需要开通会员"的意思，压掉 */
     }
     int trimmed = BTBAdTrimPrompts(cell, 0);
@@ -108,7 +144,7 @@ static void BTBAdForceOn(UIView *cell, NSString *tag) {
 
 /* 宿主状态源：一律 YES */
 static BOOL BTBAd_isCurrentUserCloseAD(id self, SEL _cmd) {
-    return YES;
+    return BTBCloseADOn();
 }
 
 static BOOL BTBAd_isCloseADOpened(id self, SEL _cmd) {
@@ -116,13 +152,16 @@ static BOOL BTBAd_isCloseADOpened(id self, SEL _cmd) {
 }
 
 static void BTBAd_configIsCurrentUserCloseAD(id self, SEL _cmd, BOOL v) {
-    if (gOrigConfigCloseAD) gOrigConfigCloseAD(self, _cmd, YES);
+    /* 宿主这一路会去打会员接口、没开通就弹"立即开通"。我们只认「打开」，
+     * 「关闭」只由用户拨开关（BTBAd_closeADCellSwitchPressed）来决定。 */
+    if (v) BTBSetCloseADOn(YES);
+    (void)gOrigConfigCloseAD;
 }
 
 static void BTBAd_closeADCellSetObject(id self, SEL _cmd, id obj) {
     if (gOrigCloseADCellSetObject) gOrigCloseADCellSetObject(self, _cmd, obj);
     @try {
-        BTBAdSetBool(obj, @"closeAdIsOpen", YES);
+        BTBAdSetBool(obj, @"closeAdIsOpen", BTBCloseADOn());
         BTBAdSetBool(obj, @"closeAdVipClose", NO);
         BTBAdForceOn((UIView *)self, @"超级会员去广告");
     } @catch (NSException *e) { }
@@ -132,27 +171,21 @@ static void BTBAd_closeADCellSetObject(id self, SEL _cmd, id obj) {
 static void BTBAd_closeADCellSwitchPressed(id self, SEL _cmd, id sender) {
     UISwitch *sw = [sender isKindOfClass:[UISwitch class]] ? (UISwitch *)sender : nil;
     if (!sw) sw = BTBAdFindSwitch((UIView *)self, 0);
-    if (sw && !sw.isOn) [sw setOn:YES animated:NO];
+    BOOL want = sw ? sw.isOn : !BTBCloseADOn();   /* 用户刚拨完，sw.isOn 就是新状态 */
+    BTBSetCloseADOn(want);
     id model = BTBAdValue(self, @"closeModel");
-    BTBAdSetBool(model, @"closeAdIsOpen", YES);
+    BTBAdSetBool(model, @"closeAdIsOpen", want);
     BTBAdSetBool(model, @"closeAdVipClose", NO);
-
-    Class mgr = NSClassFromString(@"TBCPersonalInfoManager");
-    if (mgr && [mgr respondsToSelector:NSSelectorFromString(@"sharedManager")]) {
-        id shared = ((BTBAdIdFn)[mgr methodForSelector:NSSelectorFromString(@"sharedManager")])(mgr, NSSelectorFromString(@"sharedManager"));
-        if (BTBAdResponds(shared, @"configIsCurrentUserCloseAD:")) {
-            BTBAdVoidBoolFn f = (BTBAdVoidBoolFn)[shared methodForSelector:NSSelectorFromString(@"configIsCurrentUserCloseAD:")];
-            if (f) f(shared, NSSelectorFromString(@"configIsCurrentUserCloseAD:"), YES);
-        }
-    }
-    BTBAdForceOn((UIView *)self, @"超级会员去广告(点击)");
-    (void)gOrigCloseADCellSwitchPressed;   /* 故意不调原实现：原实现会弹"开通超级会员" */
+    BTBAdTrimPrompts((UIView *)self, 0);
+    BTBLogAlways(@"[ad] 用户拨动开关：%@（开关=%@）", want ? @"开" : @"关",
+                 sw ? (sw.isOn ? @"ON" : @"OFF") : @"无");
+    (void)gOrigCloseADCellSwitchPressed;   /* 不调原实现：它会弹"开通超级会员" */
 }
 
 static void BTBAd_autoCellSetObject(id self, SEL _cmd, id obj) {
     if (gOrigAutoCellSetObject) gOrigAutoCellSetObject(self, _cmd, obj);
     @try {
-        BTBAdSetBool(obj, @"closeAdIsOpen", YES);
+        BTBAdSetBool(obj, @"closeAdIsOpen", BTBCloseADOn());
         BTBAdSetBool(obj, @"closeAdVipClose", NO);
         BTBAdForceOn((UIView *)self, @"超级会员去广告(auto)");
     } @catch (NSException *e) { }
@@ -187,16 +220,9 @@ static void BTBAd_didSelectObject(id self, SEL _cmd, id obj, id indexPath) {
     BOOL isVipRow = ([cls containsString:@"VipCloseAD"] ||
                      (title && [title containsString:@"超级会员"]));
     if (isVipRow) {
-        BTBLogAlways(@"[ad] 点击「%@」行（%@），直接去开通弹窗→改为开开关", title ?: @"超级会员去广告", cls);
-        Class mgr = NSClassFromString(@"TBCPersonalInfoManager");
-        if (mgr && [mgr respondsToSelector:NSSelectorFromString(@"sharedManager")]) {
-            id shared = ((BTBAdIdFn)[mgr methodForSelector:NSSelectorFromString(@"sharedManager")])(mgr, NSSelectorFromString(@"sharedManager"));
-            if (BTBAdResponds(shared, @"configIsCurrentUserCloseAD:")) {
-                BTBAdVoidBoolFn f = (BTBAdVoidBoolFn)[shared methodForSelector:NSSelectorFromString(@"configIsCurrentUserCloseAD:")];
-                if (f) f(shared, NSSelectorFromString(@"configIsCurrentUserCloseAD:"), YES);
-            }
-        }
-        /* 把页面上这一行的开关重新拨正 */
+        BTBLogAlways(@"[ad] 点击「%@」行（%@），改为直接拨开关", title ?: @"超级会员去广告", cls);
+        BTBSetCloseADOn(!BTBCloseADOn());
+        /* 把页面上这一行的开关按新状态同步 */
         if ([self respondsToSelector:NSSelectorFromString(@"tableView")]) {
             UITableView *tv = (UITableView *)BTBAdValue(self, @"tableView");
             if ([tv isKindOfClass:[UITableView class]]) {

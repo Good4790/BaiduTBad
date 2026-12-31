@@ -42,6 +42,10 @@ void BTBPPInstallClassHooks(void);
 void BTBInstallMyPageHooks(void);
 void BTBInstallMsgHooks(void);
 void BTBInstallAdSettingHooks(void);
+/* 「设置→广告设置→超级会员去广告」的真实开关状态（默认开，可开可关，持久化在 App 的 NSUserDefaults） */
+BOOL BTBCloseADOn(void);
+void BTBSetCloseADOn(BOOL on);
+BOOL BTBCloseADRuleAllowed(BTBRule rule);
 void BTBMyEnsureForTab(void);
 /* 实际写入的日志路径（沙盒里可能落到 /var/tmp 或 App 容器 tmp） */
 NSString *BTBLogPathNow(void);

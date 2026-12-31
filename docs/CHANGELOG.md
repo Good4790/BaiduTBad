@@ -1156,6 +1156,18 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
 
+## 1.9.8（2026-01-01）
+
+**「超级会员去广告」改为真开关：能开、能关、状态持久化**
+1.9.7 把它钉成了常量 YES，用户拨开关会被我们自己弹回 ON（日志 `[ad] 用户拨动开关` 之前全是 `(点击)：开关=ON` 4 次，回弹 4 次）。1.9.8 改成状态机：
+
+- 新增持久化状态 `BTBCloseADOn`（写 App 自己的 `NSUserDefaults`，默认 **开**），跨启动保持。
+- `TBCPersonalInfoManager -isCurrentUserCloseAD` 返回这个状态（不再是常量 YES）；`-isCloseADOpened` 仍返回 YES，只表示"这个开关可用"，不表示"已开"。
+- `-configIsCurrentUserCloseAD:` 只接受 YES（宿主那一路会打会员接口、非会员就弹「立即开通」，全部不调原实现）；**关闭只由用户拨开关决定**。
+- `TBCCloseADSettingCell -setObject:` / `-switchBtnPressed:`：开关按真实状态渲染，用户拨到哪就存哪，不弹窗、不弹回。
+- `TBCAdSettingViewController -didSelectObject:atIndexPath:`：点这一行＝翻转开关。
+- 真正联动：`BTBCloseADRuleAllowed()` 在 `canInitWithRequest:` 处做闸门 —— 关掉这个开关后，广告类规则（frs/page、getFeedAd、adBid、pb/page、personalized、threadlist、generalTab、frsBottom、sidebar/home 及几条整接口拦截）**整条放行**，不再改写也不再拦；打开则全部生效。做到"关了就真有广告、开了就干净"。
+
 ## 1.9.7（2026-01-01）
 
 **新功能：接管「设置 → 广告设置」两个开关**

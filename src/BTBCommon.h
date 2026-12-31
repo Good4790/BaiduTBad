@@ -40,6 +40,7 @@ void BTBInstallTabHooks(void);
 void BTBInstallPersonalHooks(void);
 void BTBPPInstallClassHooks(void);
 void BTBInstallMyPageHooks(void);
+void BTBInstallMsgHooks(void);
 void BTBMyEnsureForTab(void);
 /* 实际写入的日志路径（沙盒里可能落到 /var/tmp 或 App 容器 tmp） */
 NSString *BTBLogPathNow(void);

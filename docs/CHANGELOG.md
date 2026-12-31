@@ -552,3 +552,69 @@ kNativePageKeySetting          设置
 所以内容很少也能拖动并有橡皮筋回弹。整页仍是静态控件，120Hz 无压力。
 
 产物：`BaiduTBad_1.6.0_RootHide.deb`。
+
+## 1.7.0 (2026-12-31) —— 消息页屏蔽、入口全部改回原生类、统计数字改按 ivar 扫描
+
+### 0. 根因（1.6.0 全废的原因）
+
+1.6.0 把五个入口交给 `TBCFlutterRouter -open:key:` 传 `kNativePageKey*`。真机日志已经打得很清楚：
+
+```
+[my] 路由 open key=kNativePageKeyMyCollection
+[my] 路由生效（1）：顶页已变 FLBFlutterViewContainer
+```
+
+**开出来的是 `FLBFlutterViewContainer` —— 一个空的 Flutter 容器页**，因为那个 router 实例是我们
+`alloc/init` 出来的，没有注册任何页面规则，key 只被当成了一个没有内容的 Dart 页面名。
+所以「点进去全白」。这条路由**彻底作废**，五个入口一律回到直接 `alloc` 原生 VC。
+
+### 1. 消息页屏蔽（新增 `src/BTBMsg.m`）
+
+消息页是原生 `TBCMessageCollectionView`（UICollectionView 子类，1.2.x 探针树里就在），所以按视图过滤：
+
+- 关键词命中即隐藏整条 cell：`活动君`（贴吧活动君v1）、`通知权限` / `打开通知` / `开启通知` / `开启推送`；
+- `TBCMessageFeedHeaderPushNoticeCell`（通知权限引导 cell）不看文案，直接隐藏；
+- 挂三处钩子：`TBCMessageCollectionView -layoutSubviews`、`TBCMessageContainerViewController` 等 5 个
+  消息 VC 的 `-viewDidAppear:`；
+- 只写 `hidden` / `alpha`，**绝不写 frame**（布局里写 frame 会自我递归到 watchdog，1.5.x 的坑）；
+- 全树扫描 0.12s 节流，滚动时不会变成每帧扫描。
+
+### 2. 五个入口改回原生 VC，收藏换成 `TBCPersonMarksViewController`
+
+marks = 收藏。它的方法表有 `marksModel` / `updateMarks` / `updateMarksByDict:` / `addFavoriteReturn` /
+`favoritePostId`，一整套收藏列表逻辑 —— 这才是「我收藏的帖子」。
+
+已彻底排除的两个错类：
+- `TBCFavoriteForumViewController`：`initBarSquareModel` / `gotoRecommendForumTabIfNeed` → **吧广场**（就是「跳进吧」）；
+- `TBCFavoriteForumCategoryTabViewController`：`tabListModel` / `categoryTabModel` / 视频 cell / 吧推荐 cell → **分类信息流**，不是收藏。
+
+### 3. 关注 / 粉丝 / 吧 全是「-」
+
+1.6.0 是猜字段名（`followNum` / `fansNum` / `forumNum`）。日志显示 `profile=TBCUserProfileItem`，
+而这个类**根本没有这三个字段**（它的成员是 `user` / `antiStat` / `postItemList` / `concernedForumList` …），
+数字在它的 `user` 子对象里。
+
+本版不再猜：直接把 `profile` 及 `user` / `profile` / `userInfo` / `*InfoItem` 子对象的**数字型 ivar 全扫一遍**，
+按名字归类（forum/bar → 吧；fans → 粉丝；follow/concern → 关注），并打印命中清单：
+
+```
+[my] 统计数据 关注=… 粉丝=… 吧=…（profile=…；命中=TBCUserProfileItem.user.xxx=…）
+```
+
+「吧」还有一条独立兜底：`profile.concernedForumList` 的条数。
+
+### 4. 三个统计项 + 用户卡都可点
+
+- 关注 → `TBCPersonAttentionViewController initWithUserID:userSex:type:`，type=0；
+- 粉丝 → 同一个类，type=1；
+- 吧 → `TBCPersonFavouriteBarsViewController initWithNibName:bundle:userId:userSex:showCommonTab:`；
+- 用户卡（头像+昵称+ID）→ `TBCRebornPersonalHomeViewController initWithUserID:isHost:`（isHost=YES）。
+
+统计项各自是独立 `UIControl`（比 label 上下各多 6pt，好点），加在用户卡之后，点统计项不会误触用户卡。
+
+### 5. 自检日志
+
+挂载后多打一条：`[my] 页面自检：子视图=… 昵称=… 关注=… 粉丝=… 吧=… 入口数=3`，
+下次出问题一眼能判断是「页面没内容」还是「数据没取到」。
+
+产物：`BaiduTBad_1.7.0_RootHide.deb`。

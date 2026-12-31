@@ -126,6 +126,12 @@ typedef NS_ENUM(NSInteger, BTBMyEntryKind) {
     BTBMyEntryHistory,
 };
 
+typedef NS_ENUM(NSInteger, BTBMyStatKind) {
+    BTBMyStatFollow = 0,
+    BTBMyStatFans,
+    BTBMyStatForum,
+};
+
 /* 前置声明 */
 static UIImage *BTBMySymbol(NSString *name, CGFloat pt);
 static NSDictionary *BTBMyResolveUser(void);
@@ -133,8 +139,8 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel);
 static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid);
 static UIViewController *BTBTopMostVC(void);
-static BOOL BTBMyOpenPageKey(NSString *key);
-void BTBMyRouterFallbackCheck(void);
+static void BTBMyPush(UIViewController *vc);
+static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid);
 static UITabBarController *BTBFindTabController(void);
 
 #pragma mark - 单个入口（图标在上、文字在下）
@@ -199,6 +205,10 @@ static UITabBarController *BTBFindTabController(void);
 @property (nonatomic, strong) UIImageView *avatarView;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UIView *userCard;
+@property (nonatomic, strong) UIControl *followCtl;
+@property (nonatomic, strong) UIControl *fansCtl;
+@property (nonatomic, strong) UIControl *forumCtl;
 @property (nonatomic, strong) UILabel *followLabel;
 @property (nonatomic, strong) UILabel *fansLabel;
 @property (nonatomic, strong) UILabel *forumLabel;
@@ -241,6 +251,14 @@ static UITabBarController *BTBFindTabController(void);
         [_settingButton addTarget:self action:@selector(tapSetting) forControlEvents:UIControlEventTouchUpInside];
         [_content addSubview:_settingButton];
 
+        /* 用户卡（头像+昵称+ID）整块可点 → 自己的主页；先加，统计控件后加，命中优先级自然正确 */
+        _userCard = [[UIView alloc] initWithFrame:CGRectZero];
+        _userCard.userInteractionEnabled = YES;
+        UITapGestureRecognizer *cardTap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                                 action:@selector(openSelfHome)];
+        [_userCard addGestureRecognizer:cardTap];
+        [_content addSubview:_userCard];
+
         _avatarView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _avatarView.backgroundColor = [UIColor tertiarySystemFillColor];
         _avatarView.layer.cornerRadius = 29.0;
@@ -258,12 +276,23 @@ static UITabBarController *BTBFindTabController(void);
         _subLabel.textColor = [UIColor secondaryLabelColor];
         [_content addSubview:_subLabel];
 
+        /* 关注 / 粉丝 / 吧：每个都是独立 UIControl + 独立 label，间距由布局给，都能点 */
         _followLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _fansLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _forumLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        for (UILabel *l in @[ _followLabel, _fansLabel, _forumLabel ]) {
-            l.attributedText = BTBMyCountText(nil);
-            [_content addSubview:l];
+        _followCtl = [[UIControl alloc] initWithFrame:CGRectZero];
+        _fansCtl = [[UIControl alloc] initWithFrame:CGRectZero];
+        _forumCtl = [[UIControl alloc] initWithFrame:CGRectZero];
+        NSArray *ctls0 = @[ _followCtl, _fansCtl, _forumCtl ];
+        NSArray *labs0 = @[ _followLabel, _fansLabel, _forumLabel ];
+        for (NSUInteger i = 0; i < 3; i++) {
+            UIControl *c0 = [ctls0 objectAtIndex:i];
+            UILabel *l0 = [labs0 objectAtIndex:i];
+            c0.tag = (NSInteger)i;
+            [c0 addTarget:self action:@selector(statTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [l0 setAttributedText:BTBMyCountPairText(@"", nil)];
+            [c0 addSubview:l0];
+            [_content addSubview:c0];
         }
 
         _rowBox = [[UIView alloc] initWithFrame:CGRectZero];
@@ -361,13 +390,20 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
     CGFloat cy = cardY + 40.0;
     CGFloat cx = textX;
     CGFloat maxX = w - pad;
-    for (UILabel *l in @[ self.followLabel, self.fansLabel, self.forumLabel ]) {
+    NSArray *ctls = @[ self.followCtl, self.fansCtl, self.forumCtl ];
+    NSArray *labs = @[ self.followLabel, self.fansLabel, self.forumLabel ];
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIControl *c = [ctls objectAtIndex:i];
+        UILabel *l = [labs objectAtIndex:i];
         CGSize fit = [l sizeThatFits:CGSizeMake(maxX - cx, 18.0)];
         CGFloat lw = ceil(fit.width);
         if (cx + lw > maxX) lw = maxX - cx;
-        l.frame = CGRectMake(cx, cy, lw, 18.0);
+        if (lw < 8.0) lw = 8.0;
+        c.frame = CGRectMake(cx - 2.0, cy - 6.0, lw + 4.0, 30.0);   /* 上下各多 6pt，好点 */
+        l.frame = CGRectMake(2.0, 6.0, lw, 18.0);
         cx += lw + 24.0;
     }
+    self.userCard.frame = CGRectMake(pad, cardY, w - pad * 2.0, avatar);
 
     CGFloat rowY = cardY + avatar + 14.0;
     CGFloat rowH = 66.0;
@@ -386,22 +422,31 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
     self.scroll.contentSize = CGSizeMake(w, contentH);
 }
 
+- (void)statTapped:(UIControl *)sender {
+    BTBLogAlways(@"[my] 点击 统计项 %ld", (long)sender.tag);
+    BTBMyOpenStats((BTBMyStatKind)sender.tag, self.uid);
+}
+
+- (void)openSelfHome {
+    BTBLogAlways(@"[my] 点击 用户卡 → 自己的主页");
+    Class c = NSClassFromString(@"TBCRebornPersonalHomeViewController");
+    id vc = c ? BTBCallIN2([c alloc], @"initWithUserID:isHost:", (self.uid.length ? self.uid : @""), YES) : nil;
+    if (!vc) { BTBLogAlways(@"[my] 个人主页类打不开"); return; }
+    BTBMyPush(vc);
+}
+
 - (void)entryTapped:(BTBMyEntryView *)sender {
     BTBMyOpenEntry(sender.kind, self.uid, self);
 }
 
 - (void)tapScan {
     BTBLogAlways(@"[my] 点击 扫一扫");
-    if (!BTBMyOpenPageKey(@"kNativePageKeyQRCodeScanner")) {
-        BTBMyOpenClass(@"TBCQRCodeScannerViewController", nil);
-    }
+    if (!BTBMyOpenClass(@"TBCQRCodeScannerViewController", nil)) BTBLogAlways(@"[my] 扫一扫类缺失");
 }
 
 - (void)tapSetting {
     BTBLogAlways(@"[my] 点击 设置");
-    if (!BTBMyOpenPageKey(@"kNativePageKeySetting")) {
-        BTBMyOpenClass(@"TBCSettingViewController", nil);
-    }
+    if (!BTBMyOpenClass(@"TBCSettingViewController", nil)) BTBLogAlways(@"[my] 设置类缺失");
 }
 
 - (void)fillWithUser:(NSDictionary *)user {
@@ -431,11 +476,6 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
 
 - (void)applyAvatar:(UIImage *)img {
     self.avatarView.image = img;
-}
-
-/* 路由兜底检查：0.9s 后若顶页没变，说明 key 没被处理，改走原生 VC 类 */
-- (void)routerFallbackCheck {
-    BTBMyRouterFallbackCheck();
 }
 
 @end
@@ -492,35 +532,10 @@ static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
     return YES;
 }
 
-/* 用 App 自己的 Flutter→原生 路由（key 取自二进制里的 kNativePageKey*） */
-static BOOL BTBMyOpenPageKey(NSString *key) {
-    Class rc = NSClassFromString(@"TBCFlutterRouter");
-    if (!rc) {
-        BTBLogAlways(@"[my] 无 TBCFlutterRouter，key=%@ 失败", key);
-        return NO;
-    }
-    id router = BTBCall0([rc class], @"sharedInstance");
-    if (!router) router = BTBCall0([rc class], @"defaultRouter");
-    if (!router) router = BTBCall0([rc alloc], @"init");
-    if (!router || ![router respondsToSelector:NSSelectorFromString(@"open:urlParams:exts:completion:")]) {
-        BTBLogAlways(@"[my] 路由实例不可用，key=%@ 失败", key);
-        return NO;
-    }
-    id nav = BTBTopMostVC().navigationController;
-    if (nav) BTBCallVoid1(router, @"setNavigationController:", nav);
-    UIWindow *win = [UIApplication sharedApplication].keyWindow;
-    if (win) BTBCallVoid1(router, @"setPresentWindow:", win);
-    BTBLogAlways(@"[my] 路由 open key=%@", key);
-    BTBCallVoid4(router, @"open:urlParams:exts:completion:", key, @{}, nil, nil);
-    return YES;
-}
+#pragma mark - 入口点击（只用原生 VC 类）
 
-#pragma mark - 入口点击（先路由，0.9s 未跳再类兜底）
-
-static int gPendingKind = -1;
-static NSString *gPendingUID = nil;
-static UIViewController *gBeforeTop = nil;
-
+/* 1.6.0 用 TBCFlutterRouter -open: 传 kNativePageKey*，真机开出来的是 FLBFlutterViewContainer（空 Flutter 容器），
+ * 所以路由这条路作废：入口一律直接 alloc 原生 VC。 */
 static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid) {
     if (kind == BTBMyEntryPost) {
         Class c = NSClassFromString(@"TBCRebornPersonalPostViewController");
@@ -528,54 +543,73 @@ static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid) {
         if (vc) { BTBLogAlways(@"[my] 入口 帖子 → RebornPersonalPost"); BTBMyPush(vc); return; }
         if (BTBMyOpenClass(@"TBCMyPostAndReplyViewController", nil)) return;
     } else if (kind == BTBMyEntryFavorite) {
-        /* 注意：TBCFavoriteForumViewController 是「吧广场」，不是收藏，不能再用 */
+        /* marks=收藏（TBCPersonMarksViewController 有 marksModel / updateMarks / favoritePostId 全套收藏列表逻辑）。
+           TBCFavoriteForumViewController 是吧广场、TBCFavoriteForumCategoryTabViewController 是分类信息流，都不是收藏。 */
+        if (BTBMyOpenClass(@"TBCPersonMarksViewController", nil)) return;
         if (BTBMyOpenClass(@"TBCFavoriteForumCategoryTabViewController", nil)) return;
-        if (BTBMyOpenClass(@"TBCPersonFavouriteBarsViewController", nil)) return;
     } else {
         if (BTBMyOpenClass(@"TBCUserHistoryViewController", nil)) return;
     }
     BTBLogAlways(@"[my] 入口 %ld 所有候选都不可用", (long)kind);
 }
 
-void BTBMyRouterFallbackCheck(void) {
-    if (gPendingKind < 0) return;
-    int kind = gPendingKind;
-    NSString *uid = gPendingUID;
-    gPendingKind = -1;
-    gPendingUID = nil;
-    UIViewController *now = BTBTopMostVC();
-    if (now && now != gBeforeTop) {
-        BTBLogAlways(@"[my] 路由生效（%ld）：顶页已变 %@", (long)kind, NSStringFromClass([now class]));
-        return;
-    }
-    BTBLogAlways(@"[my] 路由未生效（%ld），改走类兜底", (long)kind);
-    @try {
-        BTBMyClassFallback((BTBMyEntryKind)kind, uid);
-    } @catch (NSException *e) {
-        BTBLogAlways(@"[my] 兜底异常：%@", e.reason);
-    }
-}
-
 static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from) {
-    NSString *key = kind == BTBMyEntryPost ? @"kNativePageKeyMyPostAndReply"
-                  : kind == BTBMyEntryFavorite ? @"kNativePageKeyMyCollection"
-                  : @"kNativePageKeyViewHistory";
-    gBeforeTop = BTBTopMostVC();
-    gPendingKind = (int)kind;
-    gPendingUID = [uid copy];
-
-    if (BTBMyOpenPageKey(key)) {
-        if ([from respondsToSelector:NSSelectorFromString(@"routerFallbackCheck")]) {
-            [from performSelector:NSSelectorFromString(@"routerFallbackCheck") withObject:nil afterDelay:0.9];
-        }
-        return;
-    }
-    gPendingKind = -1;
     @try {
         BTBMyClassFallback(kind, uid);
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] 入口异常：%@", e.reason);
     }
+}
+
+/* 关注/粉丝 → TBCPersonAttentionViewController initWithUserID:userSex:type:（type 0=关注 1=粉丝）
+   吧 → TBCPersonFavouriteBarsViewController initWithNibName:bundle:userId:userSex:showCommonTab: */
+static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
+    NSString *u = uid.length ? uid : @"";
+    if (kind == BTBMyStatForum) {
+        Class c = NSClassFromString(@"TBCPersonFavouriteBarsViewController");
+        SEL sel = NSSelectorFromString(@"initWithNibName:bundle:userId:userSex:showCommonTab:");
+        if (c && [c instancesRespondToSelector:sel]) {
+            NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            id obj = [c alloc], a1 = nil, a2 = nil, a3 = u;
+            NSInteger sex = 0; BOOL common = YES;
+            inv.target = obj; inv.selector = sel;
+            [inv setArgument:&a1 atIndex:2];
+            [inv setArgument:&a2 atIndex:3];
+            [inv setArgument:&a3 atIndex:4];
+            [inv setArgument:&sex atIndex:5];
+            [inv setArgument:&common atIndex:6];
+            [inv invoke];
+            void *ret = NULL; [inv getReturnValue:&ret];
+            id out = (__bridge id)ret;
+            if (out) { BTBLogAlways(@"[my] 点击 吧 → 吧列表 %@", NSStringFromClass([out class])); BTBMyPush(out); return; }
+        }
+        BTBLogAlways(@"[my] 吧列表页打不开");
+        return;
+    }
+    Class c = NSClassFromString(@"TBCPersonAttentionViewController");
+    SEL sel = NSSelectorFromString(@"initWithUserID:userSex:type:");
+    if (c && [c instancesRespondToSelector:sel]) {
+        NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        id obj = [c alloc], a1 = u;
+        NSInteger sex = 0, type = (kind == BTBMyStatFans) ? 1 : 0;
+        inv.target = obj; inv.selector = sel;
+        [inv setArgument:&a1 atIndex:2];
+        [inv setArgument:&sex atIndex:3];
+        [inv setArgument:&type atIndex:4];
+        [inv invoke];
+        void *ret = NULL; [inv getReturnValue:&ret];
+        id out = (__bridge id)ret;
+        if (out) {
+            BTBLogAlways(@"[my] 点击 %@ → %@(type=%ld)",
+                         kind == BTBMyStatFans ? @"粉丝" : @"关注",
+                         NSStringFromClass([out class]), (long)type);
+            BTBMyPush(out);
+            return;
+        }
+    }
+    BTBLogAlways(@"[my] 关注/粉丝列表页打不开");
 }
 
 #pragma mark - 用户卡数据
@@ -608,6 +642,74 @@ static id BTBMyKVC(id obj, NSString *key) {
     }
 }
 
+/* 统计数字：不猜字段名，把 profile 及 user/profile/userInfo 子对象的数字型 ivar 全扫一遍按名字归类。
+ * 1.6.0 实测 profile 是 TBCUserProfileItem（本身没有 followNum/fansNum/forumNum），数字在它的 user 子对象里。 */
+static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out) {
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc) return NO;
+    const char *base = (const char *)(__bridge void *)obj;
+    ptrdiff_t off = ivar_getOffset(iv);
+    switch (enc[0]) {
+        case 'i': *out = *(int *)(base + off); return YES;
+        case 'I': *out = *(unsigned int *)(base + off); return YES;
+        case 'q': *out = *(long long *)(base + off); return YES;
+        case 'Q': *out = (long long)*(unsigned long long *)(base + off); return YES;
+        case 'l': *out = *(long *)(base + off); return YES;
+        case 'L': *out = (long long)*(unsigned long *)(base + off); return YES;
+        case 's': *out = *(short *)(base + off); return YES;
+        case 'S': *out = *(unsigned short *)(base + off); return YES;
+        case 'c': case 'B': *out = *(char *)(base + off); return YES;
+        case 'f': *out = (long long)*(float *)(base + off); return YES;
+        case 'd': *out = (long long)*(double *)(base + off); return YES;
+        default: return NO;
+    }
+}
+
+static int BTBMyClassifyIvar(NSString *low) {
+    if ([low rangeOfString:@"forum"].location != NSNotFound ||
+        [low rangeOfString:@"bar"].location != NSNotFound) return 3;   /* 吧 */
+    if ([low rangeOfString:@"fans"].location != NSNotFound) return 2;  /* 粉丝 */
+    if ([low rangeOfString:@"follow"].location != NSNotFound ||
+        [low rangeOfString:@"concern"].location != NSNotFound) return 1; /* 关注 */
+    return 0;
+}
+
+static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMutableArray *trace) {
+    if (!obj || depth > 3) return;
+    unsigned int cnt = 0;
+    Ivar *ivs = class_copyIvarList(object_getClass(obj), &cnt);
+    if (!ivs) return;
+    NSString *owner = NSStringFromClass([obj class]);
+    for (unsigned int k = 0; k < cnt; k++) {
+        Ivar iv = ivs[k];
+        const char *cn = ivar_getName(iv);
+        if (!cn) continue;
+        NSString *low = [[NSString stringWithUTF8String:cn] lowercaseString];
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc && enc[0] == '@') {
+            if (depth < 3 &&
+                ([low rangeOfString:@"user"].location != NSNotFound ||
+                 [low rangeOfString:@"profile"].location != NSNotFound ||
+                 [low rangeOfString:@"infoitem"].location != NSNotFound)) {
+                id child = nil;
+                @try { child = object_getIvar(obj, iv); } @catch (NSException *e) { child = nil; }
+                if (child) BTBMyScanNumbers(child, depth + 1, out, trace);
+            }
+            continue;
+        }
+        int kind = BTBMyClassifyIvar(low);
+        if (!kind) continue;
+        long long v = 0;
+        if (!BTBMyNumFromIvar(obj, iv, &v)) continue;
+        NSString *key = kind == 1 ? @"follow" : (kind == 2 ? @"fans" : @"forum");
+        if (!out[key]) {
+            out[key] = [NSString stringWithFormat:@"%lld", v];
+            [trace addObject:[NSString stringWithFormat:@"%@.%s=%lld", owner, cn, v]];
+        }
+    }
+    free(ivs);
+}
+
 static NSDictionary *BTBMyResolveCounts(void) {
     id mgr = nil;
     Class c = NSClassFromString(@"TBCPersonalInfoManager");
@@ -617,37 +719,26 @@ static NSDictionary *BTBMyResolveCounts(void) {
         if (mgr) break;
     }
     id prof = BTBCall0(mgr, @"cachedProfile");
-    if (!prof) prof = BTBCall0(BTBCall0(mgr, @"personalInfoModel"), @"profile");
-    if (!prof) {
-        BTBLogAlways(@"[my] 统计数据：无缓存 profile（manager=%@）", mgr ? NSStringFromClass([mgr class]) : @"缺失");
-        return nil;
-    }
+    if (!prof) prof = BTBMyKVC(BTBMyKVC(mgr, @"personalInfoModel"), @"profile");
+    if (!prof) prof = BTBMyKVC(BTBMyKVC(mgr, @"personalInfoModel"), @"user");
 
-    NSString *follow = BTBMyNumString(BTBMyKVC(prof, @"followNum"));
-    if (!follow) follow = BTBMyNumString(BTBMyKVC(prof, @"followCount"));
-    if (!follow) follow = BTBMyNumString(BTBMyKVC(prof, @"concernNum"));
-    NSString *fans = BTBMyNumString(BTBMyKVC(prof, @"fansNum"));
-    if (!fans) fans = BTBMyNumString(BTBMyKVC(prof, @"fansCount"));
-    NSString *forum = BTBMyNumString(BTBMyKVC(prof, @"forumNum"));
-    if (!forum) forum = BTBMyNumString(BTBMyKVC(prof, @"forumnum"));
-    if (!forum) forum = BTBMyNumString(BTBMyKVC(prof, @"forumCount"));
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSMutableArray *trace = [NSMutableArray array];
+    if (prof) BTBMyScanNumbers(prof, 0, d, trace);
 
-    if (!follow || !fans || !forum) {
-        id user = BTBMyKVC(prof, @"user");
-        if (user) {
-            if (!follow) follow = BTBMyNumString(BTBMyKVC(user, @"followNum"));
-            if (!fans) fans = BTBMyNumString(BTBMyKVC(user, @"fansNum"));
-            if (!forum) forum = BTBMyNumString(BTBMyKVC(user, @"forumNum"));
+    /* 「吧」= 关注的吧条数 */
+    if (!d[@"forum"]) {
+        id list = BTBMyKVC(prof, @"concernedForumList");
+        if (list && [list respondsToSelector:NSSelectorFromString(@"count")]) {
+            NSUInteger n = ((NSUInteger (*)(id, SEL))objc_msgSend)(list, NSSelectorFromString(@"count"));
+            if (n) d[@"forum"] = [NSString stringWithFormat:@"%lu", (unsigned long)n];
         }
     }
 
-    BTBLogAlways(@"[my] 统计数据 关注=%@ 粉丝=%@ 吧=%@（profile=%@）",
-                 follow ?: @"?", fans ?: @"?", forum ?: @"?", NSStringFromClass([prof class]));
-
-    NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    if (follow) d[@"follow"] = follow;
-    if (fans) d[@"fans"] = fans;
-    if (forum) d[@"forum"] = forum;
+    BTBLogAlways(@"[my] 统计数据 关注=%@ 粉丝=%@ 吧=%@（profile=%@；命中=%@）",
+                 d[@"follow"] ?: @"?", d[@"fans"] ?: @"?", d[@"forum"] ?: @"?",
+                 prof ? NSStringFromClass([prof class]) : @"缺失",
+                 trace.count ? [trace componentsJoinedByString:@","] : @"无");
     return d.count ? d : nil;
 }
 
@@ -764,7 +855,12 @@ void BTBMyEnsureForTab(void) {
         page = [[BTBMyPageView alloc] initWithFrame:host.bounds];
         [host addSubview:page];
         objc_setAssociatedObject(host, kBTBMyPageKey, page, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [page fillWithUser:BTBMyResolveUser()];
+        NSDictionary *u = BTBMyResolveUser();
+        [page fillWithUser:u];
+        BTBLogAlways(@"[my] 页面自检：子视图=%lu 昵称=%@ 关注=%@ 粉丝=%@ 吧=%@ 入口数=%lu",
+                     (unsigned long)page.content.subviews.count, page.nameLabel.text ?: @"(空)",
+                     u[@"follow"] ?: @"-", u[@"fans"] ?: @"-", u[@"forum"] ?: @"-",
+                     (unsigned long)page.entries.count);
         BTBLogAlways(@"[my] 「我的」页已挂原生页 %.0fx%.0f（host=%@）v=%s",
                      host.bounds.size.width, host.bounds.size.height,
                      NSStringFromClass([host class]), BTB_VERSION_STR);

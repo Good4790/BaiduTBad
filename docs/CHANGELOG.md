@@ -507,3 +507,48 @@ y = 图标 minY - 5
 日志会标锚点来源：`(锚图标)` / `(锚图标(label反推))` / `(锚图标(几何))`。
 
 产物：`BaiduTBad_1.5.0_RootHide.deb`。
+
+## 1.6.0 (2026-12-31) —— 入口改走 App 自己的路由 key、统计项拉开间距、彩色图标、整页可滚动
+
+### 1. 「我的收藏」打开成「进吧」：类选错了
+
+1.5.0 用的是 `TBCFavoriteForumViewController`。它在二进制里的方法为
+`initBarSquareModel` / `loadBarSquareInfoFromCache` / `gotoRecommendForumTabIfNeed` / `hasGotoRecommendForumTab`
+—— 这是**吧广场**页，所以点进去看到的是「进吧」。
+
+真正的入口本版从二进制里挖到了：Flutter 侧打开原生页用的 key 常量（`App.framework` 与主二进制里都有）
+
+```
+kNativePageKeyMyPostAndReply   我的帖子
+kNativePageKeyMyCollection     我的收藏
+kNativePageKeyViewHistory      浏览历史
+kNativePageKeyQRCodeScanner    扫一扫
+kNativePageKeySetting          设置
+```
+
+于是新增 `BTBMyOpenPageKey()`：调 `TBCFlutterRouter -open:urlParams:exts:completion:`（先尝试取实例，
+取不到就 `alloc/init`，并把当前 `navigationController`、`presentWindow` 设进去）。
+这就是 App 自己打开这些页面的方式，内容不会再错。
+兜底：`performSelector:afterDelay:0.9` 检查顶页有没有变化，没变才退回原生 VC 类
+（收藏类兜底改为 `TBCFavoriteForumCategoryTabViewController` / `TBCPersonFavouriteBarsViewController`，
+**不再用**吧广场那个）。日志：`[my] 路由 open key=…` / `[my] 路由生效（1）：顶页已变 …`。
+
+### 2. 关注 / 粉丝 / 吧 挤在一起
+
+原来是拼成一个 attributed string，中间只有 3 个空格，数字变长就贴在一起。
+本版拆成三个独立 `UILabel`，各自 `sizeThatFits` 取宽，**项间距固定 24pt**，数字多长都不会挤。
+
+### 3. 图标要彩色的
+
+原页那三个图标是服务端下发的图片（`personal_center` 的 Flutter 资源里只有 `icon_mask_Crown24.webp` 一张，
+本地没有这三个图标），离线拿不到原图。本版改用同风格**实心彩色字形**：
+我的帖子=蓝 `doc.text.fill`、我的收藏=橙 `star.fill`、浏览历史=青 `clock.fill`，
+统一 `UIImageRenderingModeAlwaysTemplate` + 各自 tintColor。要换成别的图形/颜色，说一声即可。
+
+### 4. 整页要能上下滑、有触顶触底 Q 弹
+
+页面重构成 `UIScrollView + contentView`：`alwaysBounceVertical = YES`、隐藏滚动条、
+`contentInsetAdjustmentBehavior = Never`；内容高度不足一屏时按 `bounds.height + 1` 撑开，
+所以内容很少也能拖动并有橡皮筋回弹。整页仍是静态控件，120Hz 无压力。
+
+产物：`BaiduTBad_1.6.0_RootHide.deb`。

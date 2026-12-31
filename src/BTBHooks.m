@@ -89,9 +89,10 @@ static NSURLSessionConfiguration *BTBInjectConfig(NSURLSessionConfiguration *cfg
 __attribute__((constructor)) static void BTBInit(void) {
     @autoreleasepool {
         BTBLoadConfig();
-        BTBLogAlways(@"BaiduTBad %s 载入 pid=%d enabled=%d video=%d debug=%d",
+        BTBLogAlways(@"BaiduTBad %s 载入 pid=%d enabled=%d video=%d debug=%d bundle=%@ log=%@",
                      BTB_VERSION_STR, (int)getpid(),
-                     BTBEnabled ? 1 : 0, BTBFilterVideoThread ? 1 : 0, BTBDebugLog ? 1 : 0);
+                     BTBEnabled ? 1 : 0, BTBFilterVideoThread ? 1 : 0, BTBDebugLog ? 1 : 0,
+                     [[NSBundle mainBundle] bundleIdentifier], BTBLogPathNow());
         if (!BTBEnabled) return;
 
         BTBSwizzle([NSURLSession class],

@@ -33,6 +33,8 @@ extern BOOL BTBFilterVideoThread; /* 拦截推荐页视频帖，默认 YES（同
 extern BOOL BTBDebugLog;          /* 详细日志，默认 NO */
 
 void BTBLoadConfig(void);
+/* 实际写入的日志路径（沙盒里可能落到 /var/tmp 或 App 容器 tmp） */
+NSString *BTBLogPathNow(void);
 void BTBLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 void BTBLogAlways(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 /* 每个进程前 N 条事件无论开关都写，便于装机后确认是否真的拦到了请求 */

@@ -11,9 +11,39 @@ BOOL BTBDebugLog = NO;
 
 static NSString *const kBTBPrefsPath =
     @"/var/mobile/Library/Preferences/com.ps.baidutbad.plist";
-static NSString *const kBTBLogPath =
-    @"/var/mobile/Library/Logs/BaiduTBad.log";
 static const unsigned long long kBTBLogMaxSize = 256 * 1024;
+/* 贴吧是沙盒 App，/var/mobile/Library/Logs 未必可写，按顺序找一个能写的路径 */
+static NSString *gBTBLogPath = nil;
+
+static NSString *BTBResolveLogPath(void) {
+    if (gBTBLogPath) return gBTBLogPath;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *cands = [NSMutableArray arrayWithObjects:
+        @"/var/mobile/Library/Logs/BaiduTBad.log",
+        @"/var/tmp/BaiduTBad.log", nil];
+    NSString *tmp = NSTemporaryDirectory();
+    if (tmp.length) [cands addObject:[tmp stringByAppendingPathComponent:@"BaiduTBad.log"]];
+
+    for (NSString *p in cands) {
+        NSString *dir = [p stringByDeletingLastPathComponent];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        if (![fm fileExistsAtPath:p]) {
+            [fm createFileAtPath:p contents:[NSData data] attributes:nil];
+        }
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+        if (!fh) continue;
+        @try {
+            [fh seekToEndOfFile];
+            [fh closeFile];
+            gBTBLogPath = p;
+            return p;
+        } @catch (NSException *e) {
+            [fh closeFile];
+        }
+    }
+    gBTBLogPath = cands.lastObject;
+    return gBTBLogPath;
+}
 
 /* ---------------- 配置 ---------------- */
 
@@ -28,6 +58,7 @@ void BTBLoadConfig(void) {
 /* ---------------- 日志 ---------------- */
 
 static void BTBWriteLog(NSString *line) {
+    NSString *kBTBLogPath = BTBResolveLogPath();
     @synchronized (kBTBLogPath) {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *dir = [kBTBLogPath stringByDeletingLastPathComponent];
@@ -83,6 +114,8 @@ void BTBLogEvent(NSString *fmt, ...) {
     va_end(ap);
     BTBWriteLog(s);
 }
+
+NSString *BTBLogPathNow(void) { return BTBResolveLogPath(); }
 
 void BTBLogAlways(NSString *fmt, ...) {
     va_list ap;

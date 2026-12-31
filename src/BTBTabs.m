@@ -346,20 +346,38 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     for (NSUInteger i = 0; i < badges.count; i++) {
         UIView *bg = [badges objectAtIndex:i];
         UIView *owner = [owners objectAtIndex:i];
-        CGRect of = owner.frame;
-        CGFloat x = CGRectGetMaxX(of) - bg.frame.size.width - 2.0;   /* 右上角，留 2pt 内缩 */
-        CGFloat y = of.origin.y + 2.0;
+        /* 锚点从「按钮」换成「按钮里的图标」：
+           按钮 71x48，图标只有 ~26x26 居中，钉在按钮右上角会离图标很远（用户实测「分得太开」）。
+           取图标右上角，再让红点与图标有 5pt 交集 —— 就是「搭在图标角上」的效果。 */
+        UIView *icon = nil;
+        for (UIView *sv in owner.subviews) {
+            if (sv.hidden || sv.alpha < 0.05) continue;
+            if ([sv isKindOfClass:[UIImageView class]]) { icon = sv; break; }
+        }
+        if (!icon) {
+            for (UIView *sv in owner.subviews) {
+                if (sv.hidden) continue;
+                if ([NSStringFromClass([sv class]) rangeOfString:@"Image" options:NSCaseInsensitiveSearch].location != NSNotFound
+                    && sv.bounds.size.width > 6) { icon = sv; break; }
+            }
+        }
+        CGRect anchor = owner.frame;
+        if (icon) anchor = [icon convertRect:icon.bounds toView:bar];
+        CGFloat x = CGRectGetMaxX(anchor) - 5.0;
+        CGFloat y = CGRectGetMinY(anchor) - 5.0;
+        if (y < 0) y = 0;
         if (fabs(bg.frame.origin.x - x) >= 0.5 || fabs(bg.frame.origin.y - y) >= 0.5) {
             CGRect f = bg.frame;
             f.origin = CGPointMake(x, y);
             bg.frame = f;
         }
-        [xs addObject:[NSString stringWithFormat:@"%@@%.0f,%.0f", BTBTabLabelIn(owner, 0) ?: @"?", x, y]];
+        [xs addObject:[NSString stringWithFormat:@"%@@%.0f,%.0f(锚%@)", BTBTabLabelIn(owner, 0) ?: @"?", x, y,
+                        icon ? @"图标" : @"按钮"]];
     }
 
     if (!gBTBTabBadgeLogged && badges.count) {
         gBTBTabBadgeLogged = YES;
-        BTBLogAlways(@"[tab] 红点钉在按钮右上角：%@",
+        BTBLogAlways(@"[tab] 红点搭在图标右上角（5pt 交集）：%@",
                      [xs componentsJoinedByString:@","]);
     }
 }

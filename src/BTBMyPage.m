@@ -597,12 +597,18 @@ static NSDictionary *BTBMyResolveUser(void) {
 #pragma mark - 钩子
 
 static void btb_fv_didMove(void *self, SEL _cmd) {
-    ((void (*)(void *, SEL))objc_msgSend)(self, _cmd); /* 原实现 */
+    /* 关键：交换后 _cmd（didMoveToWindow）指向的就是本函数，调它 = 无限递归（1.4.0 崩溃原因）。
+       原实现一定在替换选择子 btb_fv_didMoveToWindow 上，必须调那个。 */
+    static int depth = 0;
+    if (depth > 0) return;
+    depth++;
+    ((void (*)(void *, SEL))objc_msgSend)(self, NSSelectorFromString(@"btb_fv_didMoveToWindow"));
     @try {
         BTBMyAttach((__bridge UIView *)self);
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] attach 异常：%@", e.reason);
     }
+    depth--;
 }
 
 void BTBInstallMyPageHooks(void) {

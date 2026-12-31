@@ -434,3 +434,38 @@ Flutter 的界面由 Dart 侧 widget 树决定，ObjC 运行时里没有对应�
 4. `BTBMyEntryView` 重写 `touchesBegan/Ended` 做按压反馈，不用 UIButton 的 imageEdgeInsets 老 API。
 
 产物：`BaiduTBad_1.4.0_RootHide.deb`（73,376 字节）。
+
+## 1.4.1 (2026-12-31) —— 修 1.4.0 启动崩溃（swizzle 递归）；红点改为搭在图标角上
+
+### 1.4.0 崩溃：`btb_fv_didMove` 无限递归（用户崩溃日志 A08DCF91）
+
+栈里 `btb_fv_didMove` 连排 100+ 帧、`EXC_BAD_ACCESS KERN_PROTECTION_FAILURE`（栈被递归吃穿）。
+根因是自己 swizzle 时调错了「原实现」：
+
+```
+method_exchangeImplementations(m1, m2) 之后：
+  didMoveToWindow          → 我们的 btb_fv_didMove
+  btb_fv_didMoveToWindow   → 原来的 FlutterView 实现
+```
+
+而 1.4.0 的 `btb_fv_didMove` 里写的是 `objc_msgSend(self, _cmd)` —— 交换后 `_cmd == didMoveToWindow`
+已经指向**本函数自己**，于是自己调自己。正确写法是调**替换选择子**：
+`objc_msgSend(self, @selector(btb_fv_didMoveToWindow))`。同时加 `depth` 重入守卫兜底。
+
+> 这条与 1.2.0 的「layout 钩子改 frame 自我递归」是同一类错误的两个变种：
+> swizzle 出来的替代实现里，`_cmd` 永远是**被替换的那个选择子**，不是原来的选择子。
+
+### 红点：从「按钮右上角」改成「图标右上角 + 5pt 交集」
+
+用户实测「红点跟消息图标分得太开」。原因是锚点取错了：`UITabBarButton` 是 71x48，
+里面的图标只有 ~26x26 且居中，钉在按钮右上角自然离图标很远。
+本版在按钮子树里找 `UIImageView`（`UITabBarSwappableImageView`）作为锚点，换算到 tabBar 坐标系后：
+
+```
+x = 图标 maxX - 5      // 红点左半压住图标的右上角，形成「一点点交集」
+y = 图标 minY - 5
+```
+
+找不到图标时退回按钮 frame（日志会打 `(锚按钮)`）。日志文案：`[tab] 红点搭在图标右上角（5pt 交集）：消息@43,0(锚图标)`。
+
+产物：`BaiduTBad_1.4.1_RootHide.deb`。

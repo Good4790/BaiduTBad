@@ -26,3 +26,7 @@
 - **objc_msgSend 强转**：某些 Theos 工具链直接报 `too few arguments`，用 `NSInvocation` 更省事且类型安全。
 - **别在 layout 钩子里改 frame**：把尺寸同步交给 `autoresizingMask`，原生页自己算自己的布局。
 - **120fps**：不透明纯色背景 + 静态控件 + 一次图片下载即可；避免 `UIVisualEffectView`、避免 `.shouldRasterize`。
+
+## 补充（1.4.1 崩溃复盘）
+`method_exchangeImplementations` 之后，在替换实现里调「原实现」必须调**替换选择子**，
+不能调 `_cmd` —— 交换后 `_cmd` 指向的就是替换实现自己，会自我递归（1.4.0 启动即崩，栈里 100+ 帧同函数）。

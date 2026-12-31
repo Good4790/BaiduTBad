@@ -397,3 +397,40 @@ TBCTabBar 375x83@0,729
 之前所有版本在「我的」页上的失败都不是匹配条件写错，而是**这一页根本不是 ObjC 渲染**。
 
 产物：`BaiduTBad_1.3.1_RootHide.deb`。1.3.0 归入 `archive/`。
+
+## 1.4.0 (2026-12-31) —— 自建原生页顶替「我的」（Flutter 页不再参与渲染）
+
+### 为什么必须换实现路径
+
+1.3.1 的 `[probe]` 已证明「我的」页整页是 `FlutterView 375x729`（Dart 绘制）。
+Flutter 的界面由 Dart 侧 widget 树决定，ObjC 运行时里没有对应的 UIView/UILabel，
+任何 `swizzle` 都改不到它。所以「去胶囊 / 去 11 个入口 / 只留三行」这三条在 Flutter 页内部**不可能实现**，
+唯一可行的是：**盖一层原生页**，视觉上把 Flutter 页整页替换掉。
+
+### 做法（`src/BTBMyPage.m`）
+
+| 环节 | 实现 |
+| --- | --- |
+| 触发 | `swizzle` `FlutterView -didMoveToWindow`（Flutter.framework 里的真实 ObjC 类） |
+| 只作用于「我的」 | 底栏最后一项被选中 **且** 该 FlutterView 在其视图树里（否则别的 Flutter 页会被误盖） |
+| 替换 | 在 FlutterView 的父视图上挂 `BTBMyPageView`（frame = FlutterView.frame，`autoresizingMask` 自适应）；`FlutterView.alpha = 0` |
+| 用户卡 | 头像 58pt 圆 + 昵称 20pt 半粗 + 副标题 12pt，数据取自 `SAPIMainManager.currentLoginModel`（`displayname`/`uname`/`uid`/`os_headImgURLString`/`portrait`） |
+| 头像地址 | 优先 `os_headImgURLString`；否则按二进制里的模板 `https://himg.bdimg.com/sys/portrait/item/%@.jpg` 拼 |
+| 三入口 | 一行三个等分，图标在上（SF Symbols 线性镂空 `doc.text` / `star` / `clock.arrow.circlepath`）、文字在下；行高 66pt，位于用户卡正下方，即原创作中心胶囊的位置 |
+| 点击 | 我的帖子 → `TBCRebornPersonalPostViewController initWithUserID:isHost:`（兜底 `TBCMyPostViewController` + `setUserID:`）；我的收藏 → `TBCFavoriteForumViewController` / `TBCPersonFavouriteBarsViewController`；浏览历史 → `TBCUserHistoryViewController initWithSourceType:forumName:dateFilter:` |
+| 120Hz | 整页只有静态 `UILabel`/`UIImageView`/`UIControl`，无 `UIVisualEffectView`、无滚动视图、无阴影光栅化、无定时器；头像一次后台下载后回主线程赋值 |
+
+### 踩过的坑（都写进代码注释）
+
+1. **swizzle 继承方法必须先把实现落到本类**：`FlutterView` 的 `didMoveToWindow` 继承自 `UIView`，
+   `class_getInstanceMethod` 返回的是 `UIView` 的那个 Method；直接 `method_exchangeImplementations`
+   等于把 `UIView` 的实现换掉 —— 全 App 每个视图的 `didMoveToWindow` 都会跑到我们的函数里。
+   正确顺序：`class_addMethod(cls, orig, 继承来的 IMP, types)` → `class_addMethod(cls, repl, ...)` →
+   `method_setImplementation(repl, newImp)` → `method_exchangeImplementations`。
+2. **不用 `objc_msgSend` 强转**：本工具链（iPhoneOS16.5.sdk + clang）对 `objc_msgSend` 的函数指针强转报
+   `too few arguments to function call`，改用 `NSInvocation`（顺便天然处理 BOOL/NSInteger 参数类型）。
+3. 布局不写 `layoutSubviews` 钩子：`BTBMyPageView` 自己算自己的 frame，宿主尺寸变化靠 `autoresizingMask`，
+   避免 1.2.x 那类「layout 里改 frame 自我递归」。
+4. `BTBMyEntryView` 重写 `touchesBegan/Ended` 做按压反馈，不用 UIButton 的 imageEdgeInsets 老 API。
+
+产物：`BaiduTBad_1.4.0_RootHide.deb`（73,376 字节）。

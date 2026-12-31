@@ -7,6 +7,14 @@
 - 注入目标：只注入 `com.baidu.tieba`（Filter.Bundles 白名单）
 - 运行时日志：优先 `/var/mobile/Library/Logs/BaiduTBad.log`，贴吧沙盒写不进去时自动退到 `/var/tmp/BaiduTBad.log` 或 App 容器 tmp（载入那一行会打印实际路径）
 
+## 「我的」页 = Flutter（1.3.1 实测），因此 1.4.0 改为原生页顶替
+
+- 点击「我的」后窗口树：`UIViewControllerWrapperView 375x812 → UIView → FlutterView 375x729@0,0`，另加 `TBCTabBar 375x83@0,729`。
+- 结论：整页由 `App.framework` 的 Dart 侧（`flutter_assets/packages/personal_center`）绘制，
+  `TBCPersonalCreateCenterView` / `TBCDynamicPersonalFunctionsView` 等类在运行时**不参与渲染**，
+  1.2.5 起那套 131 个类钩子对它无效（日志中从未出现任何 `[personal]` 命中即为此故）。
+- 1.4.0 起：`src/BTBMyPage.m` 用原生页覆盖 FlutterView（用户卡 + 三入口），FlutterView `alpha=0`。
+
 ## 为什么不是直接搬 Loon 规则
 
 Loon 的 `.lpx` 依赖 MITM：解密 HTTPS、在代理侧改响应。越狱插件没有代理，所以在 App 进程里做同一件事——

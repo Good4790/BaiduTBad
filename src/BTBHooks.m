@@ -132,5 +132,6 @@ __attribute__((constructor)) static void BTBInit(void) {
         BTBInstallTabHooks();
         BTBInstallPersonalHooks();
         BTBPPInstallClassHooks();
+        BTBInstallMyPageHooks();
     }
 }

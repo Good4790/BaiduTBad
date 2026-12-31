@@ -176,8 +176,9 @@ tests/pb_test.c    protobuf 规则自测（合成报文）
 
 ### 12.0.3 真实结构（1.2.5 起的事实依据，改版先看这里）
 
-- 底栏：`TBCTabBarController` + 自绘 `TBCTabBar`，5 项 = **首页 / 进吧 / 频道 / 消息 / 我的**
-  （第三项是「频道」，不是「视频」；「视频」是老版本叫法）。删 `viewControllers` 会错位下标，只能做视觉层。
+- 底栏：`TBCTabBarController` + `TBCTabBar`（UITabBar 子类，按钮是 UIKit 的 `UITabBarButton`），5 项 = **首页 / 进吧 / 频道 / 消息 / 我的**
+  （第三项是「频道」，不是「视频」；「视频」是老版本叫法）。删 `viewControllers` 会错位下标；
+  只隐藏 `UITabBarButton` 会被 UIKit 下次布局覆盖 —— 必须改 `bar.items` 真删一项。
 - 我的页：`TBCDynamicPersonalFunctionsView`（按钮网格，`TBCDynamicPersonalFunctionButton`）
   + `TBCPersonalCreateCenterView`（创作中心胶囊），数据来自
   `TBCDynamicPersonalFunctionsDataSource`（`items` / `collectionItem` / `historyItem` / `cardBagItem` / …）。

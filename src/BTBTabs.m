@@ -43,6 +43,23 @@ static NSString *BTBTabTextOfVC(UIViewController *vc) {
 
 /* 12.0.3 实测底栏为：首页 / 进吧 / 频道 / 消息 / 我的 —— 要去掉的是「频道」，
    「视频」只是老版本的说法，两个都认，避免以后版本改名。 */
+static NSString *BTBTabLabelIn(UIView *v, int depth) {
+    if (!v || depth > 3) return nil;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length) return t;
+    }
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)v) titleForState:UIControlStateNormal];
+        if (t.length) return t;
+    }
+    for (UIView *s in v.subviews) {
+        NSString *r = BTBTabLabelIn(s, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
 static BOOL BTBTabBlockedText(NSString *t) {
     if (!t.length) return NO;
     if ([t isEqualToString:@"频道"]) return YES;
@@ -80,6 +97,7 @@ static NSArray *BTBTabFilteredVCs(NSArray *vcs) {
 
 static char kBTBTabReportKey;
 static BOOL gBTBTabDataLayerEnabled = NO;
+void BTBInstallSelectProbe(void);
 static BOOL gBTBTabDataOffLogged = NO;
 
 /* 每个底栏类首次进入时打一条结构日志：有多少项、每项标题是什么。
@@ -239,6 +257,63 @@ static void BTBTabRedistribute(UIView *bar) {
     }
 }
 
+
+/* 真正的去项：UITabBar 自己的 items 数组删一项，UIKit 会自己把 4 项等分排好。
+   只隐藏 UITabBarButton 是没用的 —— UITabBar 每次 layout 都会重新摆 5 个按钮，
+   洞留在原地，这正是 1.2.5 日志里"移除成功"但界面没排版的原因。 */
+static BOOL BTBTabDropBarItem(UIView *bar, UIView *button) {
+    if (!bar || ![bar respondsToSelector:@selector(items)] ||
+        ![bar respondsToSelector:@selector(setItems:)]) return NO;
+    NSArray *items = nil;
+    @try { items = ((NSArray *(*)(id, SEL))objc_msgSend)(bar, @selector(items)); }
+    @catch (NSException *e) { return NO; }
+    if (![items isKindOfClass:[NSArray class]] || items.count < 2) return NO;
+
+    NSMutableArray *btns = [NSMutableArray array];
+    for (UIView *s in bar.subviews) {
+        if ([NSStringFromClass([s class]) rangeOfString:@"TabBarButton"].location != NSNotFound)
+            [btns addObject:s];
+    }
+    [btns sortUsingFunction:BTBTabByX context:NULL];
+    NSUInteger idx = [btns indexOfObjectIdenticalTo:button];
+    if (idx == NSNotFound || idx >= items.count) return NO;
+
+    /* 校验：先看这个下标上的 item 标题是不是「频道」，不是就按标题重新找，
+       防止按钮的左右顺序和 items 顺序不一致时误删了别的项。 */
+    NSString *want = BTBTabLabelIn(button, 0);
+    NSString *got = nil;
+    @try {
+        id it = [items objectAtIndex:idx];
+        if ([it respondsToSelector:@selector(title)]) {
+            id t = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title));
+            if ([t isKindOfClass:[NSString class]]) got = t;
+        }
+    } @catch (NSException *e) {}
+    if (want.length && got.length && ![got isEqualToString:want]) {
+        NSUInteger alt = NSNotFound;
+        for (NSUInteger i = 0; i < items.count; i++) {
+            id it = [items objectAtIndex:i];
+            id t = nil;
+            @try { t = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title)); } @catch (NSException *e) {}
+            if ([t isKindOfClass:[NSString class]] && [(NSString *)t isEqualToString:want]) { alt = i; break; }
+        }
+        if (alt == NSNotFound) return NO;
+        BTBLogAlways(@"[tab] items 顺序与按钮不一致（第 %lu 项是「%@」），改删第 %lu 项「%@」",
+                     (unsigned long)idx, got ?: @"?", (unsigned long)alt, want);
+        idx = alt;
+    }
+
+    NSMutableArray *nv = [items mutableCopy];
+    [nv removeObjectAtIndex:idx];
+    @try { ((void(*)(id, SEL, NSArray *))objc_msgSend)(bar, @selector(setItems:), nv); }
+    @catch (NSException *e) { return NO; }
+
+    BTBLogAlways(@"[tab] 从 %@.items 移除第 %lu 项：%lu -> %lu 项（UIKit 自动等分）",
+                 NSStringFromClass([bar class]), (unsigned long)idx,
+                 (unsigned long)items.count, (unsigned long)nv.count);
+    return YES;
+}
+
 static void BTBTabVisualApply(UIView *root) {
     if (!BTBHideVideoTab || !root) return;
 
@@ -255,15 +330,15 @@ static void BTBTabVisualApply(UIView *root) {
         if (BTBTabBlockedText(t)) {
             UIView *bar = nil, *item = nil;
             if (BTBTabLocateItem(v, root, &bar, &item) && bar && item) {
-                if (!item.hidden) {
-                    item.hidden = YES;
-                    item.alpha = 0.0;
-                    BTBLogEvent(@"[tab] 视觉层移除底栏项「%@」 %@ %.0fx%.0f bar=%@",
-                                t, NSStringFromClass([item class]),
-                                item.bounds.size.width, item.bounds.size.height,
-                                NSStringFromClass([bar class]));
-                }
-                BTBTabRedistribute(bar);
+                item.hidden = YES;
+                item.alpha = 0.0;
+                BTBLogEvent(@"[tab] 视觉层移除底栏项「%@」 %@ %.0fx%.0f bar=%@",
+                            t, NSStringFromClass([item class]),
+                            item.bounds.size.width, item.bounds.size.height,
+                            NSStringFromClass([bar class]));
+                /* 先走 items 真删（有条目数组就删，交给 UIKit 排）；
+                   没有条目数组的自绘栏才退回隐藏 + 手动等分 */
+                if (!BTBTabDropBarItem(bar, item)) BTBTabRedistribute(bar);
                 return;
             }
         }
@@ -490,4 +565,88 @@ void BTBInstallTabHooks(void) {
     BTBLogAlways(@"[tab] 视觉层钩子安装 %ld 个类 / %ld 个方法：%@",
                  (long)gBTBTabClasses.count, (long)installed,
                  [gBTBTabClasses componentsJoinedByString:@","]);
+    BTBInstallSelectProbe();
+}
+
+#pragma mark - 选中即取证：把「我的」页真实视图树抓出来
+
+/* 之前 1.2.5 的日志里，「我的」页那 131 个类一条都没触发。与其继续加钩子猜，
+   不如在切 Tab 的时候直接把那一刻的窗口视图树打出来 —— 谁渲染的、叫什么类、
+   是原生还是 Flutter，一眼看得到。 */
+
+static NSString *BTBProbeText(UIView *v) {
+    if ([v isKindOfClass:[UILabel class]]) return ((UILabel *)v).text;
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)v) titleForState:UIControlStateNormal];
+        return t.length ? t : nil;
+    }
+    if ([v respondsToSelector:@selector(text)]) {
+        @try {
+            id t = ((id(*)(id, SEL))objc_msgSend)(v, @selector(text));
+            if ([t isKindOfClass:[NSString class]]) return t;
+        } @catch (NSException *e) {}
+    }
+    return nil;
+}
+
+static void BTBProbeDump(UIView *v, int depth, NSUInteger *budget, NSMutableString *out) {
+    if (!v || *budget == 0 || depth > 10) return;
+    (*budget)--;
+    NSString *t = BTBProbeText(v);
+    if (t.length > 20) t = [t substringToIndex:20];
+    [out appendFormat:@"%*s%@ %@%.0fx%.0f@%.0f,%.0f%@\n", depth * 2, "",
+                      NSStringFromClass([v class]), v.hidden ? @"[hid]" : @"",
+                      v.frame.size.width, v.frame.size.height,
+                      v.frame.origin.x, v.frame.origin.y,
+                      t.length ? [NSString stringWithFormat:@"「%@」", t] : @""];
+    for (UIView *s in v.subviews) BTBProbeDump(s, depth + 1, budget, out);
+}
+
+@interface BTBProbeDumpOnce : NSObject
+@end
+
+@implementation BTBProbeDumpOnce
++ (void)fire:(NSTimer *)t {
+    [t invalidate];
+    UIWindow *win = nil;
+    @try {
+        id app = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("UIApplication"),
+                                                sel_registerName("sharedApplication"));
+        NSArray *wins = ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+        win = [wins firstObject];
+    } @catch (NSException *e) {}
+    if (!win) return;
+    NSUInteger budget = 700;
+    NSMutableString *out = [NSMutableString stringWithString:@"[probe] 窗口视图树\n"];
+    BTBProbeDump(win, 0, &budget, out);
+    BTBLogAlways(@"[probe] %@", out);
+}
+@end
+
+static void BTBProbeScheduleDump(void) {
+    static int dumps = 0;
+    if (dumps >= 3) return;
+    dumps++;
+    [NSTimer scheduledTimerWithTimeInterval:0.9 target:[BTBProbeDumpOnce class]
+                                   selector:@selector(fire:) userInfo:nil repeats:NO];
+}
+
+static IMP gBTBTabSelectOrig = NULL;
+
+static void btb_tab_selectIndex(id self, SEL _cmd, NSUInteger idx) {
+    if (gBTBTabSelectOrig) ((void(*)(id, SEL, NSUInteger))gBTBTabSelectOrig)(self, _cmd, idx);
+    BTBLogAlways(@"[tab] 选中 index=%lu（%@）", (unsigned long)idx, NSStringFromClass([self class]));
+    BTBProbeScheduleDump();
+}
+
+void BTBInstallSelectProbe(void) {
+    Class c = objc_getClass("TBCTabBarController");
+    if (!c) return;
+    SEL sel = @selector(setSelectedIndex:);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m || method_getImplementation(m) == (IMP)btb_tab_selectIndex) return;
+    gBTBTabSelectOrig = method_getImplementation(m);
+    if (!class_addMethod(c, sel, (IMP)btb_tab_selectIndex, method_getTypeEncoding(m)))
+        method_setImplementation(m, (IMP)btb_tab_selectIndex);
+    BTBLogAlways(@"[tab] 选中探针已装（TBCTabBarController setSelectedIndex:）");
 }

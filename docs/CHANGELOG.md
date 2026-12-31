@@ -220,3 +220,39 @@ if (gBTBTabDepth > 0) return;    // ← 深度到这才置位，已经晚了
   两套逻辑不再互相打架。
 
 产物：`BaiduTBad_1.2.5_RootHide.deb`（54,092 字节）。1.2.4 归入 `archive/`。
+
+## 1.2.6 (2026-12-31) —— 底栏改成真删 items；切 Tab 时抓整窗视图树
+
+1.2.5 的日志（19:22:26 载入）已经证明「命中」了，但仍有两件事没成：
+
+```
+[tab] 视觉层移除底栏项「频道」 UITabBarButton 71x48 bar=TBCTabBar
+[tab] 视觉层等分重排 4 项，单项宽 94 bar=TBCTabBar
+… 0.4s 后 …
+[tab] 视觉层移除底栏项「频道」 UITabBarButton 71x48 bar=TBCTabBar   ← 又一次
+```
+
+### 根因：`TBCTabBar` 是 UITabBar，按钮由 UIKit 按 items 自己摆
+
+只把 `UITabBarButton` 设为 `hidden` + 手写 frame，等于跟 UIKit 的 `layoutSubviews` 抢位置：
+每次布局它都按 `items`（5 个）重新摆一遍，我们的 94pt 等分立刻被覆盖，洞留在原位。
+所以「移除成功」是真的，界面没排版也是真的 —— 两者可以同时成立。
+
+**改法**：直接改 `bar.items`。定位到「频道」按钮后，按按钮的左右顺序求下标，
+再从 `items` 里删掉那一项（先按标题校验下标，顺序不一致就按标题重找，避免误删别的 tab）。
+item 对象还是原来那些，`UITabBarController` 的 item→VC 映射不受影响，
+所以点「我的」仍然进「我的」，不会错位。删完 UIKit 自己把 4 项等分排满。
+没有 `items` 数组的自绘栏才退回「隐藏 + 手动等分」。
+
+### 「我的」页：日志只能证明没被打开过
+
+用户回传的这份 1.2.5 日志从 `19:22:26.277 载入` 起，到 `19:22:28.95` 结束（共 2.7 秒，全是 HTTPDNS 探测），
+期间**没有任何 `[personal]` 行**，也没有任何一次 Tab 切换。也就是说这一轮「我的」页根本没进过，
+`items 重写` / `网格` / `胶囊` 三条日志没有出现，不能说明代码没命中。
+
+为避免再来一轮「装了但没人看」的往返，本版加了切 Tab 取证：
+- `TBCTabBarController -setSelectedIndex:` 装探针，打 `[tab] 选中 index=N（类名）`；
+- 每次切 Tab 后 0.9s 把**整个窗口视图树**导出一次（≤700 节点，含类名/尺寸/文案，最多 3 次），
+  标签 `[probe] 窗口视图树`。原生还是 Flutter（出现 `FlutterView` 就说明这页不是 ObjC 渲染）一眼可判。
+
+产物：`BaiduTBad_1.2.6_RootHide.deb`（57,228 字节）。1.2.5 归入 `archive/`。

@@ -801,3 +801,39 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 ```
 
 产物：`BaiduTBad_1.7.5_RootHide.deb`。
+
+## 1.7.6 (2026-12-31) —— 右滑返回锁死 / 关注·粉丝·吧 数字 / 我的帖子二级页
+
+### 1) 右滑退出后整条导航栈被锁死（返回键也点不动）
+1.7.5 的日志给出了现场：
+```
+[my] 右滑返回：原 enabled=0 delegate=_UINavigationInteractiveTransition 栈深=2
+```
+宿主的做法很简单：push 时把 `interactivePopGestureRecognizer.enabled` 关成 0，**delegate 仍是我指
+系统自己的 `_UINavigationInteractiveTransition`**。1.7.5 却把这个 delegate 换成了自建对象 ——
+系统交互式返回的过渡状态离不开它原本那个 delegate，一次手势中途没滑成，过渡就收不了尾，
+`transitionCoordinator` 一直挂着，于是整条栈被锁死：右滑没反应、左上角返回键也失效。
+
+1.7.6 改成：**只把 enabled 从 0 打开，delegate 一个字节都不动**；0.7s 后只补一次 enabled（不碰 delegate）。
+```
+[my] 右滑返回：enabled 0→1（delegate 保持 _UINavigationInteractiveTransition 栈深=2）
+```
+
+### 2) 关注 / 粉丝 / 吧 一直显示「-」
+从 `TiebaAnalysis/dump/TBClient_objc.json` 的 `TBCUserItem` 方法表拿到真名：
+`uConcernNum`（关注）、`uFansNum`（粉丝）、`uLikeForumNum`（关注的吧）。
+这三个字段是**字符串型**，而 1.7.3 为避开 SIGTRAP 定的策略是「只读数字型 ivar、对象 ivar 一律跳过」，
+所以它们整批被跳过了 —— 这就是日志里「数字字段清单」只列出 `_isMemberSelected/_clickLock/_hotLevel` 的原因。
+
+1.7.6：
+- 新增 `BTBMyCountByRealName()`，在 profile 及其 `user` / `taUserInfoItem` 子对象上按真名直取；
+- `BTBMyScanNumbers` 放开「名字命中 fans/follow/concern/forum/bar 且不是 array/list/nick/name」的对象 ivar，
+  只接受 `CFString` / `CFNumber`（仍不做 `%@` 打印，SIGTRAP 那条红线不动）；
+- 统计重试补一次 3.5s，等静默拉起的个人信息到位。
+
+### 3) 我的帖子二级页内容不对
+之前「我的帖子」被接到个人页分页容器的「贴子」页（那是主页里的贴子 tab，不是我的帖子）。
+现在直接打开宿主自己的 `TBCMyPostAndReplyViewController`（`主贴/回贴` 分段 + 右上删除，即截图那一页），
+并 `setUserID:` + `setUserName:`（昵称取自 `SAPIMainManager.currentLoginModel`）；类缺失时才回退容器。
+
+产物：`BaiduTBad_1.7.6_RootHide.deb`。

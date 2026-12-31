@@ -167,6 +167,8 @@ static id BTBMyKVC(id obj, NSString *key);
 static void BTBMyScanContainer(id node, int depth, NSMutableDictionary *out, NSMutableArray *trace);
 static NSArray *BTBMyChildKeys(void);
 static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out);
+static NSString *BTBMyNumTextFromIvar(id obj, Ivar iv);
+static NSString *BTBMyCountByRealName(id obj);
 static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMutableArray *trace);
 static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value);
 static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
@@ -507,6 +509,8 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
     if (url.length) [self performSelectorInBackground:@selector(loadAvatarInBackground:) withObject:url];
     [self performSelector:@selector(refreshCounts) withObject:nil afterDelay:0.8];
     [self performSelector:@selector(refreshCounts) withObject:nil afterDelay:2.0];
+    /* 1.7.6：个人信息是静默拉起容器后才到的，补一次晚一点的兜底 */
+    [self performSelector:@selector(refreshCounts) withObject:nil afterDelay:3.5];
 }
 
 - (void)loadAvatarInBackground:(NSString *)urlStr {
@@ -600,30 +604,11 @@ static UIViewController *BTBTopMostVC(void) {
     return vc;
 }
 
-/* 右滑返回：宿主自绘导航条的页面常常把 interactivePopGestureRecognizer 关掉
- * （或把 delegate 换成「只允许原生页」的实现），我们 push 进去的页面右滑就死。
- * 这里在 push 之后把手势重新打开，换成一个只看「栈里是否还有上一页」的 delegate。 */
-@interface BTBPopGestureDelegate : NSObject <UIGestureRecognizerDelegate>
-@property (nonatomic, weak) UINavigationController *nav;
-@end
-
-@implementation BTBPopGestureDelegate
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    UINavigationController *nav = self.nav;
-    if (!nav) return NO;
-    if (nav.viewControllers.count < 2) return NO;
-    if (nav.transitionCoordinator) return NO;                 /* 正在转场，别抢 */
-    if (nav.topViewController.view.window == nil) return NO;
-    return YES;
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return NO;
-}
-@end
-
-static BTBPopGestureDelegate *gBTBPopDelegate = nil;
-
+/* 右滑返回：宿主只是在 push 时把 interactivePopGestureRecognizer 的 enabled 关成 0，
+ * delegate 仍指向系统自己的 _UINavigationInteractiveTransition。
+ * 1.7.5 把这个 delegate 换成了自建对象 —— 系统交互式返回的过渡收不了尾：
+ * 一次手势没滑成，整条导航栈被锁死，连左上角返回键都失效（用户实测）。
+ * 正确做法：只把 enabled 打开，delegate 一个字节都不动。 */
 static void BTBMyEnableSwipeBack(UINavigationController *nav) {
     if (!nav) return;
     UIGestureRecognizer *g = nav.interactivePopGestureRecognizer;
@@ -631,16 +616,16 @@ static void BTBMyEnableSwipeBack(UINavigationController *nav) {
         BTBLogAlways(@"[my] 无 interactivePopGestureRecognizer（%@）", NSStringFromClass([nav class]));
         return;
     }
-    BTBLogAlways(@"[my] 右滑返回：原 enabled=%d delegate=%@ 栈深=%lu",
-                 (int)g.enabled,
+    if (g.enabled) {
+        BTBLogAlways(@"[my] 右滑返回：已启用（delegate=%@ 栈深=%lu）",
+                     g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)",
+                     (unsigned long)nav.viewControllers.count);
+        return;
+    }
+    g.enabled = YES;
+    BTBLogAlways(@"[my] 右滑返回：enabled 0→1（delegate 保持 %@ 栈深=%lu）",
                  g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)",
                  (unsigned long)nav.viewControllers.count);
-    g.enabled = YES;
-    if (!gBTBPopDelegate) gBTBPopDelegate = [[BTBPopGestureDelegate alloc] init];
-    gBTBPopDelegate.nav = nav;
-    g.delegate = gBTBPopDelegate;
-    /* 有些宿主还会顺手把导航栏手势层关掉，这里一并恢复 */
-    if (!nav.view.userInteractionEnabled) nav.view.userInteractionEnabled = YES;
 }
 
 static void BTBMyPush(UIViewController *vc) {
@@ -651,7 +636,7 @@ static void BTBMyPush(UIViewController *vc) {
         @try { vc.hidesBottomBarWhenPushed = YES; } @catch (NSException *e) { }
         [nav pushViewController:vc animated:YES];
         BTBMyEnableSwipeBack(nav);
-        /* 转场结束后再确认一次：宿主可能在 viewDidAppear 里把 delegate 抢回去 */
+        /* 转场结束后再确认一次（宿主常在 viewDidAppear: 里重新关掉），只补 enabled */
         [nav performSelector:NSSelectorFromString(@"btb_reenableSwipe:") withObject:nil afterDelay:0.7];
     } else {
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -659,19 +644,16 @@ static void BTBMyPush(UIViewController *vc) {
     }
 }
 
-/* 转场结束后再打开一次右滑返回（宿主会在 viewDidAppear 里重设 delegate） */
+/* 转场结束后再确认一次 enabled；delegate 一律不碰 */
 @interface UINavigationController (BTBMySwipe)
 @end
 @implementation UINavigationController (BTBMySwipe)
 - (void)btb_reenableSwipe:(id)unused {
     UIGestureRecognizer *g = self.interactivePopGestureRecognizer;
     if (!g) return;
-    if (!g.enabled) g.enabled = YES;
-    if (g.delegate != gBTBPopDelegate) {
-        if (!gBTBPopDelegate) gBTBPopDelegate = [[BTBPopGestureDelegate alloc] init];
-        gBTBPopDelegate.nav = self;
-        g.delegate = gBTBPopDelegate;
-        BTBLogAlways(@"[my] 右滑返回：delegate 被宿主换回（%@），已重新接管", 
+    if (!g.enabled) {
+        g.enabled = YES;
+        BTBLogAlways(@"[my] 右滑返回：delegate=%@ 又把 enabled 关回去了，再打开",
                      g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)");
     }
 }
@@ -693,10 +675,33 @@ static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
 
 /* 1.6.0 用 TBCFlutterRouter -open: 传 kNativePageKey*，真机开出来的是 FLBFlutterViewContainer（空 Flutter 容器），
  * 所以路由这条路作废：入口一律直接 alloc 原生 VC。 */
+/* 登录用户的昵称（只读登录模型，不触发统计解析） */
+static NSString *BTBMyCurrentNickname(void) {
+    Class c = NSClassFromString(@"SAPIMainManager");
+    id mgr = c ? BTBCall0([c class], @"sharedManager") : nil;
+    id model = BTBCall0(mgr, @"currentLoginModel");
+    NSString *n = BTBCall0(model, @"displayname");
+    if (![n isKindOfClass:[NSString class]] || !n.length) n = BTBCall0(model, @"uname");
+    return [n isKindOfClass:[NSString class]] ? n : nil;
+}
+
 static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid) {
     if (kind == BTBMyEntryPost) {
-        /* 帖子页必须放在分页容器里：单推 TBCRebornPersonalPostViewController 会「内容能显示但滑不动、点不开」
-           （容器负责 canScroll / 上下拉 / 点击回调） */
+        /* 「我的帖子」二级页 = 宿主自己的 TBCMyPostAndReplyViewController（主贴/回贴 分段 + 右上删除），
+           就是用户在截图里看到的那一页。1.7.5 之前误接到个人页分页容器的「贴子」页，内容对不上。 */
+        Class mp = NSClassFromString(@"TBCMyPostAndReplyViewController");
+        if (mp) {
+            id vc = BTBCall0([mp alloc], @"init");
+            if (vc) {
+                if (uid.length) BTBCallVoid1(vc, @"setUserID:", uid);
+                NSString *nick = BTBMyCurrentNickname();
+                if (nick.length) BTBCallVoid1(vc, @"setUserName:", nick);
+                BTBLogAlways(@"[my] 入口 帖子 → TBCMyPostAndReplyViewController（我的帖子）uid=%@ 昵称=%@", uid, nick);
+                BTBMyPush(vc);
+                return;
+            }
+        }
+        /* 兜底：个人页分页容器的「贴子」页（容器负责 canScroll / 上下拉 / 点击回调） */
         if (NSClassFromString(@"TBCRebornPersonalTabController")) {
             BTBLogAlways(@"[my] 入口 帖子 → 个人页分页容器(帖子页)");
             BTBMyOpenProfileTab(uid, 2);
@@ -859,6 +864,45 @@ static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out) {
     }
 }
 
+/* 读对象型 ivar 的数字文本：只接受 CFString / CFNumber，其它一律放弃（不做 %@ 打印，避免 SIGTRAP） */
+static NSString *BTBMyNumTextFromIvar(id obj, Ivar iv) {
+    @try {
+        id val = object_getIvar(obj, iv);
+        if (!val) return nil;
+        CFTypeID tid = CFGetTypeID((__bridge CFTypeRef)val);
+        if (tid == CFStringGetTypeID()) {
+            NSString *t = (NSString *)val;
+            return t.length ? [t copy] : nil;
+        }
+        if (tid == CFNumberGetTypeID()) {
+            NSNumber *n = (NSNumber *)val;
+            return [n stringValue];
+        }
+    } @catch (NSException *e) { }
+    return nil;
+}
+
+/* 真名直取（TiebaAnalysis 里 TBCUserItem 的方法表：uConcernNum / uFansNum / uLikeForumNum）
+ * 这些字段是字符串型，1.7.4「只读数字 ivar」的策略把它们整批跳过了，所以关注/粉丝/吧一直显示「-」。 */
+static NSString *BTBMyCountByRealName(id obj) {
+    if (!obj) return nil;
+    static NSArray *byKind = nil;
+    if (!byKind) byKind = @[ @[ @"uConcernNum", @"uConcernCount", @"followNum", @"concernNum", @"followCount" ],
+                             @[ @"uFansNum", @"fansNum", @"fansCount", @"uFansCount" ],
+                             @[ @"uLikeForumNum", @"likeForumNum", @"forumNum", @"barNum", @"concernedForumNum" ] ];
+    NSMutableString *buf = [NSMutableString string];
+    for (NSArray *keys in byKind) {
+        NSString *got = nil;
+        for (NSString *k in keys) {
+            id v = BTBMyKVC(obj, k);
+            if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length) { got = v; break; }
+            if ([v isKindOfClass:[NSNumber class]]) { got = [(NSNumber *)v stringValue]; break; }
+        }
+        [buf appendFormat:@"%@,", got ?: @"-"];
+    }
+    return buf;
+}
+
 static int BTBMyClassifyIvar(NSString *low) {
     if ([low rangeOfString:@"forum"].location != NSNotFound ||
         [low rangeOfString:@"bar"].location != NSNotFound) return 3;   /* 吧 */
@@ -880,8 +924,23 @@ static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMuta
         if (!cn) continue;
         NSString *low = [[NSString stringWithUTF8String:cn] lowercaseString];
         const char *enc = ivar_getTypeEncoding(iv);
-        if (enc && enc[0] == '@') continue;   /* 对象 ivar 不碰 */
         int kind = BTBMyClassifyIvar(low);
+        if (enc && enc[0] == '@') {
+            /* 只碰「名字命中统计词」的对象 ivar，且必须真是 NSString/NSNumber（likeForumArray 这类排除） */
+            if (!kind) continue;
+            if ([low rangeOfString:@"array"].location != NSNotFound ||
+                [low rangeOfString:@"list"].location != NSNotFound ||
+                [low rangeOfString:@"nick"].location != NSNotFound ||
+                [low rangeOfString:@"name"].location != NSNotFound) continue;
+            NSString *txt = BTBMyNumTextFromIvar(obj, iv);
+            if (!txt.length) continue;
+            NSString *key = kind == 1 ? @"follow" : (kind == 2 ? @"fans" : @"forum");
+            if (!out[key]) {
+                out[key] = txt;
+                [trace addObject:[NSString stringWithFormat:@"%@.%s=%@(str)", owner, cn, txt]];
+            }
+            continue;
+        }
         if (!kind) continue;
         long long v = 0;
         if (!BTBMyNumFromIvar(obj, iv, &v)) continue;
@@ -915,6 +974,35 @@ static NSDictionary *BTBMyResolveCounts(void) {
             id child = BTBMyKVC(prof, key);
             if (child) { BTBMyScanNumbers(child, 1, d, trace); BTBMyScanContainer(child, 0, d, trace); }
         }
+    }
+
+    /* 1.7.6：真名直取（优先，命中率最高）——profile 及其 user/taUserInfoItem 等子对象 */
+    if (prof) {
+        NSMutableArray *objs = [NSMutableArray arrayWithObject:prof];
+        for (NSString *key in BTBMyChildKeys()) {
+            id child = BTBMyKVC(prof, key);
+            if (child) [objs addObject:child];
+        }
+        NSArray *names = @[ @"follow", @"fans", @"forum" ];
+        for (id o in objs) {
+            NSString *line = BTBMyCountByRealName(o);
+            if (!line.length) continue;
+            NSArray *parts = [line componentsSeparatedByString:@","];
+            for (NSUInteger i = 0; i < names.count && i < parts.count; i++) {
+                NSString *v = [parts objectAtIndex:i];
+                if ([v isEqualToString:@"-"] || !v.length) continue;
+                NSString *k = [names objectAtIndex:i];
+                if (!d[k]) {
+                    d[k] = v;
+                    [trace addObject:[NSString stringWithFormat:@"真实字段 %@.%@=%@",
+                                      NSStringFromClass([o class]), names[i], v]];
+                }
+            }
+        }
+        BTBLogAlways(@"[my] 真名取数：%@ = %@ / %@ = %@ / %@ = %@",
+                     names[0], (prof ? BTBMyCountByRealName(prof) : @"-"),
+                     @"user", (BTBMyKVC(prof, @"user") ? BTBMyCountByRealName(BTBMyKVC(prof, @"user")) : @"-"),
+                     @"taUserInfoItem", (BTBMyKVC(prof, @"taUserInfoItem") ? BTBMyCountByRealName(BTBMyKVC(prof, @"taUserInfoItem")) : @"-"));
     }
 
     /* 「吧」= 关注的吧条数 */

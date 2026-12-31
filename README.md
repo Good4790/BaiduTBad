@@ -5,7 +5,7 @@
 - 包名：`BaiduTBad_<版本>_RootHide.deb`，当前 `BaiduTBad_1.0.0_RootHide.deb`
 - 架构：`iphoneos-arm64e`，装到 `<jbroot>/Library/MobileSubstrate/DynamicLibraries/`（包内路径 `var/jb/...`）
 - 注入目标：只注入 `com.baidu.tieba`（Filter.Bundles 白名单）
-- 运行时日志：`/var/mobile/Library/Logs/BaiduTBad.log`
+- 运行时日志：优先 `/var/mobile/Library/Logs/BaiduTBad.log`，贴吧沙盒写不进去时自动退到 `/var/tmp/BaiduTBad.log` 或 App 容器 tmp（载入那一行会打印实际路径）
 
 ## 为什么不是直接搬 Loon 规则
 
@@ -77,10 +77,10 @@ dpkg -i BaiduTBad_1.0.0_RootHide.deb   # 或 Sileo/Filza 安装
 验证：打开贴吧刷十几秒，看日志
 
 ```sh
-cat /var/mobile/Library/Logs/BaiduTBad.log
+cat /var/mobile/Library/Logs/BaiduTBad.log 2>/dev/null || cat /var/tmp/BaiduTBad.log
 ```
 
-- 出现 `BaiduTBad 1.0.0 载入 pid=...` → 注入成功
+- 出现 `BaiduTBad 1.0.0 载入 pid=... bundle=com.baidu.tieba log=...` → 注入成功（log= 是实际写入路径）
 - 出现 `[net] GET rule=1 ...` / `[json] rule=1 12KB -> 8KB` / `[proto] rule=8 24KB -> 22KB` → 真的拦到并改写了
 - 只有载入行、没有任何 `[net]` → 贴吧这批接口没走 `NSURLSession`/`NSURLConnection`，需要换拦截层（见下）
 

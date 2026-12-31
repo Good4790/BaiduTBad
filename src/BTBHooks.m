@@ -93,6 +93,9 @@ __attribute__((constructor)) static void BTBInit(void) {
                      BTB_VERSION_STR, (int)getpid(),
                      BTBEnabled ? 1 : 0, BTBFilterVideoThread ? 1 : 0, BTBDebugLog ? 1 : 0,
                      [[NSBundle mainBundle] bundleIdentifier], BTBLogPathNow());
+        /* 同时打到系统日志：用户抓 syslog / Console 时也能看到载入与日志路径 */
+        NSLog(@"[BaiduTBad] v%s loaded pid=%d log=%@", BTB_VERSION_STR, (int)getpid(),
+              BTBLogPathNow() ?: @"(none)");
         if (!BTBEnabled) return;
 
         BTBSwizzle([NSURLSession class],

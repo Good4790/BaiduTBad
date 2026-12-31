@@ -24,6 +24,7 @@
 BOOL BTBSlimPersonal = YES;
 
 static char kBTBPPCountKey;
+static char kPPRestyledKey;
 static NSMutableDictionary *gBTBPPOrig = nil;
 static NSMutableArray *gBTBPPHookedClasses = nil;
 static BOOL gBTBPPDumpedOnce = NO;
@@ -181,7 +182,7 @@ static void BTBPPApply(id host, UIView *root) {
 
     NSNumber *n = objc_getAssociatedObject(host, &kBTBPPCountKey);
     NSInteger cnt = n ? n.integerValue : 0;
-    if (cnt >= 3) return;
+    if (cnt >= 2) return;
 
     BTBPPRows rows = {NULL, NULL, NULL, NULL};
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
@@ -280,7 +281,8 @@ static void BTBPPApply(id host, UIView *root) {
             if (!row) continue;
             row.hidden = NO;
             row.alpha = 1.0;
-            row.frame = CGRectMake(target.origin.x + w * (CGFloat)i, target.origin.y, w, h);
+            CGRect rf = CGRectMake(target.origin.x + w * (CGFloat)i, target.origin.y, w, h);
+            if (!CGRectEqualToRect(row.frame, rf)) row.frame = rf;
             /* 行内部的背景/点击区跟着走 */
             for (UIView *s in row.subviews) {
                 if (s.bounds.size.height >= 10.0 &&
@@ -288,7 +290,11 @@ static void BTBPPApply(id host, UIView *root) {
                     s.frame = row.bounds;
                 }
             }
-            BTBPPRestyleRow(row, w, h, (i == 1 ? icon : nil));
+            /* 行内排版只做一次：重复写 frame 会反复触发 layout */
+            if (!objc_getAssociatedObject(row, &kPPRestyledKey)) {
+                objc_setAssociatedObject(row, &kPPRestyledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                BTBPPRestyleRow(row, w, h, (i == 1 ? icon : nil));
+            }
         }
         BTBLogEvent(@"[personal] 三入口已搬到胶囊位置 grid=%@ y=%.0f h=%.0f w=%.0f",
                     NSStringFromClass([container class]), target.origin.y, h, w);
@@ -313,13 +319,17 @@ static void BTBPPApply(id host, UIView *root) {
 
 #pragma mark - 钩子
 
-static void BTBPPForward(id self, SEL _cmd, BOOL isAppear, BOOL arg) {
-    NSString *key = [NSString stringWithFormat:@"%@|%@",
-                     NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
-    NSValue *v = [gBTBPPOrig objectForKey:key];
-    if (!v) return;
-    if (isAppear) ((void(*)(id, SEL, BOOL))[v pointerValue])(self, _cmd, arg);
-    else          ((void(*)(id, SEL))[v pointerValue])(self, _cmd);
+static char kPPLayoutOrigKey;
+static char kPPAppearOrigKey;
+static char kPPSubLayoutOrigKey;
+static __thread int gBTBPPDepth = 0;
+
+static IMP BTBPPOrigIMP(Class c, char *key) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        NSValue *v = objc_getAssociatedObject(k, key);
+        if (v) return (IMP)[v pointerValue];
+    }
+    return NULL;
 }
 
 static UIView *BTBPPRootOf(id self) {
@@ -328,14 +338,37 @@ static UIView *BTBPPRootOf(id self) {
     return nil;
 }
 
+/* 重入保护：我们改 frame 会再次触发 layout，不拦住就会像 1.2.0 那样把栈撑爆 */
+static void BTBPPRun(id self, UIView *root) {
+    if (gBTBPPDepth > 0) return;
+    if (!BTBSlimPersonal) return;
+    gBTBPPDepth++;
+    @try {
+        BTBPPApply(self, root);
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
+    }
+    gBTBPPDepth--;
+}
+
 static void btb_pp_layout(id self, SEL _cmd) {
-    BTBPPForward(self, _cmd, NO, NO);
-    BTBPPApply(self, BTBPPRootOf(self));
+    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPLayoutOrigKey);
+    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+    BTBPPRun(self, BTBPPRootOf(self));
 }
 
 static void btb_pp_appear(id self, SEL _cmd, BOOL animated) {
-    BTBPPForward(self, _cmd, YES, animated);
-    BTBPPApply(self, BTBPPRootOf(self));
+    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPAppearOrigKey);
+    if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
+    BTBPPRun(self, BTBPPRootOf(self));
+}
+
+static void btb_pp_sublayout(id self, SEL _cmd) {
+    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPSubLayoutOrigKey);
+    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+    if (gBTBPPDepth > 0 || !BTBSlimPersonal) return;
+    if (![self isKindOfClass:[UIView class]]) return;
+    BTBPPRun(self, (UIView *)self);
 }
 
 static BOOL BTBPPWantedClass(Class c) {
@@ -355,7 +388,6 @@ static BOOL BTBPPWantedClass(Class c) {
 }
 
 void BTBInstallPersonalHooks(void) {
-    gBTBPPOrig = [NSMutableDictionary dictionary];
     gBTBPPHookedClasses = [NSMutableArray array];
 
     int total = objc_getClassList(NULL, 0);
@@ -370,18 +402,21 @@ void BTBInstallPersonalHooks(void) {
         if (!BTBPPWantedClass(c)) continue;
         NSString *name = [NSString stringWithUTF8String:class_getName(c)];
         BOOL touched = NO;
-        for (NSString *selName in @[@"viewDidLayoutSubviews", @"viewDidAppear:", @"layoutSubviews"]) {
-            SEL s = NSSelectorFromString(selName);
-            Method m = class_getInstanceMethod(c, s);
+
+        struct { SEL sel; IMP imp; char *key; } specs[3] = {
+            { @selector(viewDidLayoutSubviews), (IMP)btb_pp_layout,   &kPPLayoutOrigKey },
+            { @selector(viewDidAppear:),        (IMP)btb_pp_appear,   &kPPAppearOrigKey },
+            { @selector(layoutSubviews),        (IMP)btb_pp_sublayout, &kPPSubLayoutOrigKey },
+        };
+        for (int k = 0; k < 3; k++) {
+            Method m = class_getInstanceMethod(c, specs[k].sel);
             if (!m) continue;
             IMP orig = method_getImplementation(m);
-            BOOL isAppear = [selName isEqualToString:@"viewDidAppear:"];
-            if (orig == (IMP)btb_pp_layout || orig == (IMP)btb_pp_appear) continue;
-            gBTBPPOrig[[NSString stringWithFormat:@"%@|%@", name, selName]] =
-                [NSValue valueWithPointer:orig];
-            IMP imp = isAppear ? (IMP)btb_pp_appear : (IMP)btb_pp_layout;
-            if (!class_addMethod(c, s, imp, method_getTypeEncoding(m))) {
-                method_setImplementation(m, imp);
+            if (orig == specs[k].imp) continue;
+            objc_setAssociatedObject(c, specs[k].key, [NSValue valueWithPointer:orig],
+                                     OBJC_ASSOCIATION_RETAIN);
+            if (!class_addMethod(c, specs[k].sel, specs[k].imp, method_getTypeEncoding(m))) {
+                method_setImplementation(m, specs[k].imp);
             }
             touched = YES;
             installed++;

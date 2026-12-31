@@ -1,14 +1,18 @@
 /*
- * BTBTabs.m —— 去掉底栏「视频」，并把剩下的 Tab 重新平均排版（v1.2.0）
+ * BTBTabs.m —— 去掉底栏「视频」，并把剩下的 Tab 重新平均排版（v1.2.1）
  *
- * 12.0.3 的底栏有两种可能形态，v1.1.0 只处理了第一种，导致用户实测「没生效」：
- *   A) UITabBarController 结构：viewControllers 就是底栏项（v1.1.0 的做法，保留）；
+ * 12.0.3 的底栏有两种可能形态：
+ *   A) UITabBarController 结构：viewControllers 就是底栏项；
  *   B) 自绘底栏：TBCTabBar / BBAMultiTabBar / BBAMultiTabItemView 等手写视图，
- *      「视频」是其中一个 item view（甚至可能是 myTabBtn 那种独立按钮），
- *      改 viewControllers 完全无效。
- * 所以 v1.2.0 增加一条纯视觉兜底：在任何 tab-bar 形态的控制器布局完成后，
- * 在底栏区域里按「文字含视频」找到那个 item view，隐藏它，再把同级的其余 item
- * 等分重排。视觉兜底与数据层过滤互不影响，哪条命中都能让用户看到 4 个等分项。
+ *      「视频」只是其中一个 item view，改 viewControllers 完全无效。
+ * 两条路都做：数据层过滤 + 视觉层按文字移除并等分重排 + 屏幕下部兜底隐藏。
+ *
+ * v1.2.1 修掉 1.2.0 的致命问题：钩子里改 frame 会再触发 layout，形成
+ * btb_tab_layout 无限自我递归 → 栈撑爆 SIGSEGV（用户崩溃日志已见）。
+ * 现在三重保护：
+ *   1) __thread 深度计数，重入时只调用原实现、不再做任何改造；
+ *   2) 原始 IMP 存在「类关联对象」里，不再每次调用拼 stringWithFormat 去查字典；
+ *   3) 每个控制器实例最多改造 2 轮，且 frame 相同就不写（写 frame 才触发重排）。
  */
 #import "BTBCommon.h"
 #import <objc/runtime.h>
@@ -17,12 +21,14 @@
 
 BOOL BTBHideVideoTab = YES;
 
-static IMP gBTBTabOrigSetVCs = NULL;
-static NSMutableDictionary *gBTBTabOrig = nil;
+static char kBTBTabLayoutOrigKey;
+static char kBTBTabAppearOrigKey;
+static char kBTBTabPassKey;
+static __thread int gBTBTabDepth = 0;
 static NSMutableArray *gBTBTabClasses = nil;
 static BOOL gBTBTabNotTabBarLogged = NO;
 static BOOL gBTBTabVisualLogged = NO;
-static BOOL gBTBTabApplying = NO;
+static IMP gBTBTabOrigSetVCs = NULL;
 
 #pragma mark - 判定与过滤
 
@@ -61,24 +67,15 @@ static NSArray *BTBTabFilteredVCs(NSArray *vcs) {
     return changed ? out : vcs;
 }
 
-#pragma mark - 数据层：UITabBarController 形态
-
-static void BTBTabApplyInner(id tb);
+#pragma mark - 数据层
 
 static void BTBTabApply(id tb) {
     if (!BTBHideVideoTab || !tb) return;
-    if (gBTBTabApplying) return;
-    gBTBTabApplying = YES;
-    BTBTabApplyInner(tb);
-    gBTBTabApplying = NO;
-}
-
-static void BTBTabApplyInner(id tb) {
     if (![tb respondsToSelector:@selector(viewControllers)] ||
         ![tb respondsToSelector:@selector(setViewControllers:animated:)]) {
         if (!gBTBTabNotTabBarLogged) {
             gBTBTabNotTabBarLogged = YES;
-            BTBLogAlways(@"[tab] 底栏不是 UITabBarController 结构（%@），走视觉兜底",
+            BTBLogAlways(@"[tab] 底栏不是 UITabBarController 结构（%@），只走视觉层",
                          NSStringFromClass([tb class]));
         }
         return;
@@ -98,7 +95,7 @@ static void BTBTabApplyInner(id tb) {
     id selVC = (sel < cur.count) ? [cur objectAtIndex:sel] : nil;
 
     NSArray *nv = BTBTabFilteredVCs(cur);
-    if (nv.count == 0) return;
+    if (nv.count == 0 || nv.count == cur.count) return;
 
     ((void(*)(id, SEL, NSArray *, BOOL))objc_msgSend)(tb, @selector(setViewControllers:animated:), nv, NO);
 
@@ -107,30 +104,14 @@ static void BTBTabApplyInner(id tb) {
         NSUInteger idx = [nv indexOfObjectIdenticalTo:selVC];
         if (idx != NSNotFound) newSel = idx;
     }
-    if ([tb respondsToSelector:@selector(setSelectedIndex:)]) {
+    if (newSel < nv.count && [tb respondsToSelector:@selector(setSelectedIndex:)]) {
         ((void(*)(id, SEL, NSUInteger))objc_msgSend)(tb, @selector(setSelectedIndex:), newSel);
     }
-
-    /* 让宿主的自定义底栏重新排版 */
-    NSArray *relayout = @[@"layoutTabBarUI", @"relayoutAllTabsVC", @"layoutTabbar",
-                          @"layoutFirstTabVC", @"layoutBadge"];
-    for (NSString *name in relayout) {
-        SEL s = NSSelectorFromString(name);
-        if ([tb respondsToSelector:s]) {
-            @try { ((void(*)(id, SEL))objc_msgSend)(tb, s); } @catch (NSException *e) {}
-        }
-    }
-    @try {
-        UITabBar *bar = ((UITabBar *(*)(id, SEL))objc_msgSend)(tb, @selector(tabBar));
-        [bar setNeedsLayout];
-        [bar layoutIfNeeded];
-    } @catch (NSException *e) {}
-
-    BTBLogEvent(@"[tab] 底栏重排完成：%lu -> %lu 项（选中 %lu）",
+    BTBLogEvent(@"[tab] 数据层去视频：%lu -> %lu 项（选中 %lu）",
                 (unsigned long)cur.count, (unsigned long)nv.count, (unsigned long)newSel);
 }
 
-#pragma mark - 视觉层：自绘底栏
+#pragma mark - 视觉层
 
 /* 从文字节点往上找「底栏容器」和「它下面那个 item 视图」 */
 static BOOL BTBTabLocateItem(UIView *leaf, UIView *root, UIView **outBar, UIView **outItem) {
@@ -152,6 +133,36 @@ static BOOL BTBTabLocateItem(UIView *leaf, UIView *root, UIView **outBar, UIView
     return NO;
 }
 
+static void BTBTabRedistribute(UIView *bar) {
+    NSMutableArray *items = [NSMutableArray array];
+    for (UIView *s in bar.subviews) {
+        if (s.hidden || s.alpha < 0.05) continue;
+        if (s.bounds.size.height < bar.bounds.size.height * 0.5) continue;
+        if (s.bounds.size.width < 10.0) continue;
+        [items addObject:s];
+    }
+    if (items.count < 2) return;
+    CGFloat w = bar.bounds.size.width / (CGFloat)items.count;
+    CGFloat h = bar.bounds.size.height;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        UIView *it = [items objectAtIndex:i];
+        CGRect target = CGRectMake(w * (CGFloat)i, it.frame.origin.y, w, h);
+        if (CGRectEqualToRect(it.frame, target)) continue;   /* 相同就不写，避免再触发 layout */
+        it.frame = target;
+    }
+    if ([bar isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)bar;
+        CGSize cs = bar.bounds.size;
+        if (!CGSizeEqualToSize(sv.contentSize, cs)) sv.contentSize = cs;
+        if (!CGPointEqualToPoint(sv.contentOffset, CGPointZero)) sv.contentOffset = CGPointZero;
+    }
+    if (!gBTBTabVisualLogged) {
+        gBTBTabVisualLogged = YES;
+        BTBLogAlways(@"[tab] 视觉层等分重排 %lu 项，单项宽 %.0f bar=%@",
+                     (unsigned long)items.count, w, NSStringFromClass([bar class]));
+    }
+}
+
 static void BTBTabVisualApply(UIView *root) {
     if (!BTBHideVideoTab || !root) return;
 
@@ -167,46 +178,23 @@ static void BTBTabVisualApply(UIView *root) {
 
         if (t.length && [t rangeOfString:@"视频"].location != NSNotFound) {
             UIView *bar = nil, *item = nil;
-            if (BTBTabLocateItem(v, root, &bar, &item) && bar && item && !item.hidden) {
-                item.hidden = YES;
-                item.alpha = 0.0;
-                BTBLogEvent(@"[tab] 视觉移除底栏项「%@」 %@ %.0fx%.0f bar=%@ %.0fx%.0f",
-                            t, NSStringFromClass([item class]),
-                            item.bounds.size.width, item.bounds.size.height,
-                            NSStringFromClass([bar class]),
-                            bar.bounds.size.width, bar.bounds.size.height);
-                /* 同级 item 等分重排 */
-                NSMutableArray *items = [NSMutableArray array];
-                for (UIView *s in bar.subviews) {
-                    if (s.hidden || s.alpha < 0.05) continue;
-                    if (s.bounds.size.height < bar.bounds.size.height * 0.5) continue;
-                    if (s.bounds.size.width < 10.0) continue;
-                    [items addObject:s];
+            if (BTBTabLocateItem(v, root, &bar, &item) && bar && item) {
+                if (!item.hidden) {
+                    item.hidden = YES;
+                    item.alpha = 0.0;
+                    BTBLogEvent(@"[tab] 视觉层移除底栏项「%@」 %@ %.0fx%.0f bar=%@",
+                                t, NSStringFromClass([item class]),
+                                item.bounds.size.width, item.bounds.size.height,
+                                NSStringFromClass([bar class]));
                 }
-                if (items.count >= 2) {
-                    CGFloat w = bar.bounds.size.width / (CGFloat)items.count;
-                    CGFloat h = bar.bounds.size.height;
-                    for (NSUInteger i = 0; i < items.count; i++) {
-                        UIView *it = [items objectAtIndex:i];
-                        it.frame = CGRectMake(w * (CGFloat)i, it.frame.origin.y, w, h);
-                    }
-                    if ([bar isKindOfClass:[UIScrollView class]]) {
-                        ((UIScrollView *)bar).contentSize = bar.bounds.size;
-                        ((UIScrollView *)bar).contentOffset = CGPointZero;
-                    }
-                    if (!gBTBTabVisualLogged) {
-                        gBTBTabVisualLogged = YES;
-                        BTBLogAlways(@"[tab] 底栏视觉重排 %lu 项，单项宽 %.0f",
-                                     (unsigned long)items.count, w);
-                    }
-                }
-                return; /* 一轮只处理一个底栏 */
+                BTBTabRedistribute(bar);
+                return;
             }
         }
         if (v.subviews.count) [queue addObjectsFromArray:v.subviews];
     }
 
-    /* 兜底：底栏容器形态认不出来时，只要「视频」二字精确出现在屏幕下部，就把它所在的两层隐藏 */
+    /* 兜底：容器形态认不出来时，只要「视频」二字精确出现在屏幕下部，就把它上面两层隐藏 */
     UIView *win = root.window ?: root;
     NSMutableArray *q2 = [NSMutableArray arrayWithObject:root];
     NSUInteger g2 = 0;
@@ -240,36 +228,68 @@ static void BTBTabVisualApply(UIView *root) {
 
 #pragma mark - 钩子
 
+static IMP BTBTabOrigIMP(Class c, char *key) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        NSValue *v = objc_getAssociatedObject(k, key);
+        if (v) return (IMP)[v pointerValue];
+    }
+    return NULL;
+}
+
 static void btb_tab_setVCs(id self, SEL _cmd, NSArray *vcs, BOOL animated) {
     NSArray *nv = BTBTabFilteredVCs(vcs);
     if (!gBTBTabOrigSetVCs) return;
     ((void(*)(id, SEL, NSArray *, BOOL))gBTBTabOrigSetVCs)(self, _cmd, nv, animated);
 }
 
-static void btb_tab_layout(id self, SEL _cmd) {
-    NSValue *v = [gBTBTabOrig objectForKey:
-                  [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]),
-                   NSStringFromSelector(_cmd)]];
-    if (v) ((void(*)(id, SEL))[v pointerValue])(self, _cmd);
+/* 每个控制器最多改造 2 轮 */
+static BOOL BTBTabPassAllowed(id host) {
+    if (![host isKindOfClass:[UIViewController class]]) return YES;
+    NSNumber *n = objc_getAssociatedObject(host, &kBTBTabPassKey);
+    NSInteger cnt = n ? n.integerValue : 0;
+    if (cnt >= 2) return NO;
+    objc_setAssociatedObject(host, &kBTBTabPassKey, @(cnt + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
 
-    if ([self isKindOfClass:[UIViewController class]]) {
-        UIViewController *vc = (UIViewController *)self;
-        BTBTabApply(self);
-        BTBTabVisualApply(vc.view);
-    } else if ([self isKindOfClass:[UIView class]]) {
-        BTBTabVisualApply((UIView *)self);
+static void btb_tab_layout(id self, SEL _cmd) {
+    IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabLayoutOrigKey);
+    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+    if (gBTBTabDepth > 0) return;              /* 重入：只跑原实现，不再改造 */
+    if (!BTBHideVideoTab) return;
+    if (!BTBTabPassAllowed(self)) return;
+
+    gBTBTabDepth++;
+    @try {
+        if ([self isKindOfClass:[UIViewController class]]) {
+            BTBTabApply(self);
+            BTBTabVisualApply(((UIViewController *)self).view);
+        } else if ([self isKindOfClass:[UIView class]]) {
+            BTBTabVisualApply((UIView *)self);
+        }
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[tab] 改造异常：%@", e.reason);
     }
+    gBTBTabDepth--;
 }
 
 static void btb_tab_appear(id self, SEL _cmd, BOOL animated) {
-    NSValue *v = [gBTBTabOrig objectForKey:
-                  [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]),
-                   NSStringFromSelector(_cmd)]];
-    if (v) ((void(*)(id, SEL, BOOL))[v pointerValue])(self, _cmd, animated);
-    if ([self isKindOfClass:[UIViewController class]]) {
-        BTBTabApply(self);
-        BTBTabVisualApply(((UIViewController *)self).view);
+    IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabAppearOrigKey);
+    if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
+    if (gBTBTabDepth > 0) return;
+    if (!BTBHideVideoTab) return;
+    if (!BTBTabPassAllowed(self)) return;
+
+    gBTBTabDepth++;
+    @try {
+        if ([self isKindOfClass:[UIViewController class]]) {
+            BTBTabApply(self);
+            BTBTabVisualApply(((UIViewController *)self).view);
+        }
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[tab] 改造异常：%@", e.reason);
     }
+    gBTBTabDepth--;
 }
 
 static BOOL BTBTabWantedClass(Class c) {
@@ -287,7 +307,6 @@ static BOOL BTBTabWantedClass(Class c) {
 }
 
 void BTBInstallTabHooks(void) {
-    gBTBTabOrig = [NSMutableDictionary dictionary];
     gBTBTabClasses = [NSMutableArray array];
 
     /* 数据层：TBCTabBarController 的 setViewControllers:animated: */
@@ -295,46 +314,59 @@ void BTBInstallTabHooks(void) {
     if (tb) {
         SEL s = @selector(setViewControllers:animated:);
         Method m = class_getInstanceMethod(tb, s);
-        if (m) {
+        if (m && method_getImplementation(m) != (IMP)btb_tab_setVCs) {
             gBTBTabOrigSetVCs = method_getImplementation(m);
-            if (class_addMethod(tb, s, (IMP)btb_tab_setVCs, method_getTypeEncoding(m))) {
-                /* 继承来的，已在本类新增覆盖 */
-            } else {
+            if (!class_addMethod(tb, s, (IMP)btb_tab_setVCs, method_getTypeEncoding(m))) {
                 method_setImplementation(m, (IMP)btb_tab_setVCs);
             }
             BTBLogAlways(@"[tab] 数据层钩子已装：TBCTabBarController setViewControllers:");
         }
     } else {
-        BTBLogAlways(@"[tab] 未找到 TBCTabBarController（改走视觉兜底）");
+        BTBLogAlways(@"[tab] 未找到 TBCTabBarController，只走视觉层");
     }
 
-    /* 视觉层：枚举所有 TabBar 命名的控制器 */
+    /* 视觉层：枚举所有 TabBar 命名的控制器，原始 IMP 存进类关联对象 */
     int total = objc_getClassList(NULL, 0);
     if (total <= 0) return;
     Class *classes = (Class *)malloc(sizeof(Class) * (size_t)total);
     if (!classes) return;
     total = objc_getClassList(classes, total);
+
     NSInteger installed = 0;
     for (int i = 0; i < total; i++) {
         Class c = classes[i];
         if (!BTBTabWantedClass(c)) continue;
         NSString *name = [NSString stringWithUTF8String:class_getName(c)];
         BOOL touched = NO;
-        for (NSString *selName in @[@"viewDidLayoutSubviews", @"viewDidAppear:"]) {
-            SEL s = NSSelectorFromString(selName);
-            Method m = class_getInstanceMethod(c, s);
-            if (!m) continue;
-            IMP orig = method_getImplementation(m);
-            BOOL isAppear = [selName isEqualToString:@"viewDidAppear:"];
-            if (orig == (IMP)btb_tab_layout || orig == (IMP)btb_tab_appear) continue;
-            gBTBTabOrig[[NSString stringWithFormat:@"%@|%@", name, selName]] =
-                [NSValue valueWithPointer:orig];
-            IMP imp = isAppear ? (IMP)btb_tab_appear : (IMP)btb_tab_layout;
-            if (!class_addMethod(c, s, imp, method_getTypeEncoding(m))) {
-                method_setImplementation(m, imp);
+        SEL sl = @selector(viewDidLayoutSubviews);
+        Method ml = class_getInstanceMethod(c, sl);
+        if (ml) {
+            IMP orig = method_getImplementation(ml);
+            if (orig != (IMP)btb_tab_layout) {
+                objc_setAssociatedObject(c, &kBTBTabLayoutOrigKey,
+                                         [NSValue valueWithPointer:orig],
+                                         OBJC_ASSOCIATION_RETAIN);
+                if (!class_addMethod(c, sl, (IMP)btb_tab_layout, method_getTypeEncoding(ml))) {
+                    method_setImplementation(ml, (IMP)btb_tab_layout);
+                }
+                touched = YES;
+                installed++;
             }
-            touched = YES;
-            installed++;
+        }
+        SEL sa = @selector(viewDidAppear:);
+        Method ma = class_getInstanceMethod(c, sa);
+        if (ma) {
+            IMP orig = method_getImplementation(ma);
+            if (orig != (IMP)btb_tab_appear) {
+                objc_setAssociatedObject(c, &kBTBTabAppearOrigKey,
+                                         [NSValue valueWithPointer:orig],
+                                         OBJC_ASSOCIATION_RETAIN);
+                if (!class_addMethod(c, sa, (IMP)btb_tab_appear, method_getTypeEncoding(ma))) {
+                    method_setImplementation(ma, (IMP)btb_tab_appear);
+                }
+                touched = YES;
+                installed++;
+            }
         }
         if (touched) [gBTBTabClasses addObject:name];
     }

@@ -9,40 +9,101 @@ BOOL BTBEnabled = YES;
 BOOL BTBFilterVideoThread = YES;
 BOOL BTBDebugLog = NO;
 
+#import <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <string.h>
+#include <stdlib.h>
+
 static NSString *const kBTBPrefsPath =
     @"/var/mobile/Library/Preferences/com.ps.baidutbad.plist";
 static const unsigned long long kBTBLogMaxSize = 256 * 1024;
-/* 贴吧是沙盒 App，/var/mobile/Library/Logs 未必可写，按顺序找一个能写的路径 */
-static NSString *gBTBLogPath = nil;
 
-static NSString *BTBResolveLogPath(void) {
-    if (gBTBLogPath) return gBTBLogPath;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableArray *cands = [NSMutableArray arrayWithObjects:
-        @"/var/mobile/Library/Logs/BaiduTBad.log",
-        @"/var/tmp/BaiduTBad.log", nil];
+/*
+ * 日志落盘（照 AppCacheFree 的做法）：
+ * 贴吧是沙盒 App，/var/mobile/Library/Logs 与 /var/tmp 都是整条路径被拒（open = EPERM），
+ * 所以按顺序试多个候选路径，取第一个能 open 的；同时**永远在 App 容器 tmp 里再镜像一份**，
+ * 保证用户总能拿到日志：容器路径 = <App 容器>/tmp/BaiduTBad.log
+ * 写日志用 POSIX fd 只开一次，不再每条都 fileHandleForWritingAtPath（那会在写失败时静默丢行）。
+ */
+static int  gBTBLogFD = -1;
+static int  gBTBMirrorFD = -1;
+static char gBTBLogPath[512] = {0};
+static char gBTBMirrorPath[512] = {0};
+
+static BOOL BTBOpenAppend(const char *path, int *outFD) {
+    if (!path || !path[0]) return NO;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = 0; mkdir(dir, 0777); }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return NO;
+    fchmod(fd, 0666);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    *outFD = fd;
+    return YES;
+}
+
+static void BTBResolveLogFDs(void) {
+    if (gBTBLogFD >= 0) return;
+
+    char container[512] = {0};
     NSString *tmp = NSTemporaryDirectory();
-    if (tmp.length) [cands addObject:[tmp stringByAppendingPathComponent:@"BaiduTBad.log"]];
+    if (tmp.length) {
+        snprintf(container, sizeof(container), "%s/BaiduTBad.log",
+                 [tmp fileSystemRepresentation]);
+    }
 
-    for (NSString *p in cands) {
-        NSString *dir = [p stringByDeletingLastPathComponent];
-        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-        if (![fm fileExistsAtPath:p]) {
-            [fm createFileAtPath:p contents:[NSData data] attributes:nil];
-        }
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
-        if (!fh) continue;
-        @try {
-            [fh seekToEndOfFile];
-            [fh closeFile];
-            gBTBLogPath = p;
-            return p;
-        } @catch (NSException *e) {
-            [fh closeFile];
+    const char *cands[4] = {
+        "/var/mobile/Library/Logs/BaiduTBad.log",
+        "/var/tmp/BaiduTBad.log",
+        "/var/mobile/Library/Caches/BaiduTBad.log",
+        container[0] ? container : NULL,
+    };
+    for (int i = 0; i < 4; i++) {
+        if (!cands[i]) continue;
+        if (BTBOpenAppend(cands[i], &gBTBLogFD)) {
+            snprintf(gBTBLogPath, sizeof(gBTBLogPath), "%s", cands[i]);
+            break;
         }
     }
-    gBTBLogPath = cands.lastObject;
-    return gBTBLogPath;
+
+    /* 镜像：主日志若不在容器里，就再开一份容器副本（沙盒 App 只有这里一定写得进） */
+    if (container[0] && gBTBLogPath[0] && strcmp(gBTBLogPath, container) != 0) {
+        if (BTBOpenAppend(container, &gBTBMirrorFD)) {
+            snprintf(gBTBMirrorPath, sizeof(gBTBMirrorPath), "%s", container);
+        }
+    }
+    if (gBTBLogFD < 0 && gBTBMirrorFD >= 0) {
+        /* 主路径全挂：直接用容器那份当主 */
+        gBTBLogFD = gBTBMirrorFD;
+        gBTBMirrorFD = -1;
+        snprintf(gBTBLogPath, sizeof(gBTBLogPath), "%s", gBTBMirrorPath);
+        gBTBMirrorPath[0] = 0;
+    }
+}
+
+static void BTBWriteFD(int fd, NSData *d) {
+    if (fd < 0 || d.length == 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && (unsigned long long)st.st_size > kBTBLogMaxSize) {
+        ftruncate(fd, 0);
+        lseek(fd, 0, SEEK_SET);
+    }
+    const uint8_t *bytes = (const uint8_t *)d.bytes;
+    NSUInteger left = d.length;
+    while (left > 0) {
+        ssize_t n = write(fd, bytes, left);
+        if (n <= 0) break;
+        bytes += n;
+        left -= (NSUInteger)n;
+    }
+}
+
+static NSString *BTBLogPathString(void) {
+    BTBResolveLogFDs();
+    return gBTBLogPath[0] ? [NSString stringWithUTF8String:gBTBLogPath] : nil;
 }
 
 /* ---------------- 配置 ---------------- */
@@ -60,34 +121,15 @@ void BTBLoadConfig(void) {
 /* ---------------- 日志 ---------------- */
 
 static void BTBWriteLog(NSString *line) {
-    NSString *kBTBLogPath = BTBResolveLogPath();
-    @synchronized (kBTBLogPath) {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *dir = [kBTBLogPath stringByDeletingLastPathComponent];
-        if (![fm fileExistsAtPath:dir]) {
-            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-        }
-        NSDictionary *attrs = [fm attributesOfItemAtPath:kBTBLogPath error:NULL];
-        if (attrs && [attrs fileSize] > kBTBLogMaxSize) {
-            [fm removeItemAtPath:kBTBLogPath error:NULL];
-        }
-        NSDateFormatter *df = [[NSDateFormatter alloc] init];
-        df.dateFormat = @"MM-dd HH:mm:ss.SSS";
-        NSString *full = [NSString stringWithFormat:@"%@ %@\n",
-                          [df stringFromDate:[NSDate date]], line];
-        NSData *d = [full dataUsingEncoding:NSUTF8StringEncoding];
-        if (![fm fileExistsAtPath:kBTBLogPath]) {
-            [d writeToFile:kBTBLogPath atomically:NO];
-        } else {
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kBTBLogPath];
-            @try {
-                [fh seekToEndOfFile];
-                [fh writeData:d];
-                [fh closeFile];
-            } @catch (NSException *e) {
-                [fh closeFile];
-            }
-        }
+    BTBResolveLogFDs();
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"MM-dd HH:mm:ss.SSS";
+    NSString *full = [NSString stringWithFormat:@"%@ %@\n",
+                      [df stringFromDate:[NSDate date]], line];
+    NSData *d = [full dataUsingEncoding:NSUTF8StringEncoding];
+    @synchronized ([BTBRewriteMarker class]) {
+        BTBWriteFD(gBTBLogFD, d);
+        BTBWriteFD(gBTBMirrorFD, d);
     }
 }
 
@@ -117,7 +159,7 @@ void BTBLogEvent(NSString *fmt, ...) {
     BTBWriteLog(s);
 }
 
-NSString *BTBLogPathNow(void) { return BTBResolveLogPath(); }
+NSString *BTBLogPathNow(void) { return BTBLogPathString(); }
 
 void BTBLogAlways(NSString *fmt, ...) {
     va_list ap;

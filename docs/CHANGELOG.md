@@ -78,3 +78,26 @@
 - 日志增强：启动时打印 `[check] 存在/缺失` 类清单、`[personal] 覆盖类：…`、`[tab] 视觉层钩子安装 …`；
   `DebugLog=YES` 时把「我的」页视图树（≤420 节点，含类名/尺寸/文案）写进日志，便于下一轮定位。
 - 产物：`BaiduTBad_1.2.0_RootHide.deb`（48,792 字节）。1.1.0 的 deb 归入 `archive/`。
+
+## 1.2.1 (2026-12-31)
+
+**用户反馈 + 崩溃日志定因**：1.2.0 装上后进程直接 `EXC_BAD_ACCESS (SIGSEGV) KERN_PROTECTION_FAILURE`，
+栈顶连续几十帧 `BaiduTBad.dylib btb_tab_layout + 0xfdd8` —— **无限自我递归把栈撑爆**。
+机理：`viewDidLayoutSubviews` 钩子里隐藏底栏项 + 改 item frame，改 frame 又触发宿主 layout，
+再次进钩子，再次改 frame……每轮都多一层栈，直到踩到栈保护页。
+另外用户反馈 `BaiduTBad.log` 在 jb 根与 `/var/tmp` 都没有。
+
+### 修法
+
+1. **重入保护**：`__thread int gBTBTabDepth` / `gBTBPPDepth`，重入时只调用原实现、不再改造。
+2. **原始 IMP 改存类关联对象**：不再每次进钩子拼 `stringWithFormat:` 查字典（原实现每次调用都分配字符串，
+   在布局热路径里既慢又加重递归开销）；子类实例沿父类链找关联 IMP。
+3. **幂等**：frame 相同就不写（`CGRectEqualToRect` 提前返回）；行内排版（图标/文字）每行只做一次；
+   每个控制器实例最多改造 2 轮。
+4. **去掉 `layoutIfNeeded`**：钩子里不再主动触发同步布局。
+5. **日志落盘照 `AppCacheFree` 的做法**：候选路径依次 `/var/mobile/Library/Logs` → `/var/tmp` →
+   `/var/mobile/Library/Caches` → **App 容器 `tmp/BaiduTBad.log`**，用 POSIX fd 一次 open（`O_APPEND` + `fchmod 0666`），
+   并**永远在容器 tmp 再镜像一份**（沙盒 App 只有这里一定写得进）；超过 256KB `ftruncate` 清零。
+6. 载入时额外 `NSLog(@"[BaiduTBad] v… loaded … log=…")`，抓 syslog / Console 也能定位。
+
+产物：`BaiduTBad_1.2.1_RootHide.deb`（49,108 字节）。

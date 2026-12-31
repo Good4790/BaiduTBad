@@ -83,6 +83,14 @@ protobuf 具体删什么（字段号取自 `tieba-proto.js` 的 schema）：
 | `SlimPersonal` | YES | 「我的」页只留三个入口 + 去胶囊 + 三列并排 |
 | `DebugLog` | NO | 详细日志；打开后会打印类存在性自检、覆盖类清单、「我的」页视图树采样（≤420 节点） |
 
+日志位置（沙盒 App 写不进 /var，照 AppCacheFree 的做法多路径 + 容器镜像）：
+
+```
+/var/mobile/Library/Logs/BaiduTBad.log      # 能写就写这里（RootHide 一般被拒）
+/var/tmp/BaiduTBad.log                      # 同上
+<App 容器>/tmp/BaiduTBad.log                # 一定有一份：ls /var/mobile/Containers/Data/Application/*/tmp/BaiduTBad.log
+```
+
 排查用日志关键字：`[check] 存在/缺失`、`[tab] 视觉层钩子安装`、`[tab] 视觉移除底栏项`、
 `[tab] 兜底隐藏底栏`、`[personal] 覆盖类`、`[personal] 第 N 轮整形`、`[personal] 三入口在表格/集合视图里`。
 

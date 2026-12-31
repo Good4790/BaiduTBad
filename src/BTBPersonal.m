@@ -494,12 +494,13 @@ void BTBInstallPersonalHooks(void) {
         NSString *name = [NSString stringWithUTF8String:class_getName(c)];
         BOOL touched = NO;
 
-        struct { SEL sel; IMP imp; char *key; } specs[3] = {
+        /* 1.7.7：去掉 layoutSubviews 的全类 swizzle。那是最重的一层（每次布局都走一遍），
+           而「我的」页已经换成自建原生页，这些视图整形钩子只剩开销，没有产出。 */
+        struct { SEL sel; IMP imp; char *key; } specs[2] = {
             { @selector(viewDidLayoutSubviews), (IMP)btb_pp_layout,   &kPPLayoutOrigKey },
             { @selector(viewDidAppear:),        (IMP)btb_pp_appear,   &kPPAppearOrigKey },
-            { @selector(layoutSubviews),        (IMP)btb_pp_sublayout, &kPPSubLayoutOrigKey },
         };
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 2; k++) {
             Method m = class_getInstanceMethod(c, specs[k].sel);
             if (!m) continue;
             IMP orig = method_getImplementation(m);

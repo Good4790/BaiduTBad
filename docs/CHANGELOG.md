@@ -837,3 +837,37 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 并 `setUserID:` + `setUserName:`（昵称取自 `SAPIMainManager.currentLoginModel`）；类缺失时才回退容器。
 
 产物：`BaiduTBad_1.7.6_RootHide.deb`。
+
+## 1.7.7 (2026-12-31) —— 右滑彻底不锁死 / 关注页文字重叠 / 进吧页刷新卡顿
+
+### 1) 右滑一次没滑成，整条栈又锁死
+1.7.5（换 delegate）和 1.7.6（只开 enabled、保留系统 delegate）都锁死，两轮真机已证明：
+**贴吧这套自绘导航条 + Flutter 容器的组合，系统那套交互式返回只要「起了又没完成」就收不了尾**
+（`transitionCoordinator` 挂着 → 右滑没反应、左上角返回键一起废）。既然不能让 UIKit 中途取消，
+就不用它：
+
+- `nav.interactivePopGestureRecognizer.enabled = NO` —— 关掉系统那套，杜绝半截交互式过渡；
+- 在 `nav.view` 上装自建 `UIScreenEdgePanGestureRecognizer`（左缘）：
+  `shouldBegin` 只在栈深 ≥ 2 且无进行中转场时为真；`ended` 时判定
+  「横向位移 ≥ 60pt 或速度 ≥ 450」才 `popViewControllerAnimated:`（**非交互式**）。
+  没滑够就什么都不做 —— 这是关键：失败的手势不再留下任何状态；
+- 全局钩 `UIViewController -viewDidAppear:`，宿主的帖子页/个人主页也会被装上这套手势。
+
+日志：`[my] 右滑：已关掉系统 interactivePop，改自建「滑完才 pop」手势`，成功时
+`[my] 右滑 → 非交互 pop（dx=… vx=… 栈深=…）`，没滑够时 `[my] 右滑未达阈值，忽略`。
+
+### 2) 「我关注的人 / 我的粉丝」按钮文字重叠
+宿主在 cell 刷新时会再 add 一个同文案标签，两个「已关注」叠在一起。
+新增 `BTBMyDedupeLabels()`：在同一页面内找**完全同文本且相互重叠**的标签，只留先出现的那个；
+按钮内部的 `titleLabel` 天生与按钮重叠，明确跳过（否则按钮字会被清空）。
+打开关注/粉丝页后 0.6s、1.5s 各跑一次，日志 `[my] 去重：隐藏 N 个重复文案标签`。
+
+### 3) 进吧页下拉刷新卡顿
+两处「每次布局都全量干活」的热路径被干掉：
+- `BTBMsg` 的 `UITableView -layoutSubviews` 钩子原来每次都往上走 8 层父视图、拼 8 个类名字符串做
+  `rangeOfString:@"Message"`。改成 O(1)：用一个「消息页是否在前台」的开关（在
+  `UIViewController -viewDidAppear:` 里更新），非消息页的表格一次都不扫；
+- `BTBPersonal` 那批按类名匹配（Personal/Profile/Mine/Lego）的 **`layoutSubviews` 全类 swizzle 整段移除** ——
+  它是最重的一层，而「我的」页已经换成自建原生页，这些视图整形钩子只剩开销、没有产出。保留 viewDidAppear / viewDidLayoutSubviews。
+
+产物：`BaiduTBad_1.7.7_RootHide.deb`。

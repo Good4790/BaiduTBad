@@ -18,6 +18,9 @@
 
 static const void *kBTBMsgHiddenKey = &kBTBMsgHiddenKey;
 static CFAbsoluteTime gBTBMsgLastSweep = 0;
+/* 消息页是否在前台：每次 VC 出现时更新一次。UITableView 的布局钩子直接用这个开关，
+ * 不再每次布局都往上走 8 层、拼 8 个类名字符串（那是进吧页下拉刷新卡顿的来源之一）。 */
+static BOOL gBTBMsgPageVisible = NO;
 
 static void BTBMsgSwizzle(Class cls, SEL orig, SEL repl) {
     if (!cls) return;
@@ -150,6 +153,7 @@ static void BTBMsgSweepThrottled(UIView *root) {
 @implementation UICollectionView (BTBMsg)
 - (void)btbmsg_layoutSubviews {
     [self btbmsg_layoutSubviews];      /* 替换选择子，不能调 _cmd（否则无限递归） */
+    if (!gBTBMsgPageVisible) return;
     NSString *cn = NSStringFromClass([self class]);
     if ([cn rangeOfString:@"Message"].location == NSNotFound) return;
     BTBMsgSweepThrottled(self);
@@ -160,7 +164,8 @@ static void BTBMsgSweepThrottled(UIView *root) {
 - (void)btbmsg_viewDidAppear:(BOOL)animated {
     [self btbmsg_viewDidAppear:animated];
     NSString *cn = NSStringFromClass([self class]);
-    if ([cn rangeOfString:@"Message"].location == NSNotFound) return;
+    gBTBMsgPageVisible = ([cn rangeOfString:@"Message"].location != NSNotFound);
+    if (!gBTBMsgPageVisible) return;
     BTBMsgSweep(self);
 }
 @end
@@ -170,14 +175,8 @@ static void BTBMsgSweepThrottled(UIView *root) {
 @implementation UITableView (BTBMsg)
 - (void)btbmsg_tb_layoutSubviews {
     [self btbmsg_tb_layoutSubviews];
-    UIView *p = self;
-    int guard = 0;
-    BOOL inMsg = NO;
-    while (p && guard++ < 8) {
-        if ([NSStringFromClass([p class]) rangeOfString:@"Message"].location != NSNotFound) { inMsg = YES; break; }
-        p = p.superview;
-    }
-    if (inMsg) BTBMsgSweepThrottled(self);
+    if (!gBTBMsgPageVisible) return;   /* O(1) 早退：非消息页的表格一次都不扫 */
+    BTBMsgSweepThrottled(self);
 }
 @end
 

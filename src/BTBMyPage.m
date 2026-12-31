@@ -604,28 +604,74 @@ static UIViewController *BTBTopMostVC(void) {
     return vc;
 }
 
-/* 右滑返回：宿主只是在 push 时把 interactivePopGestureRecognizer 的 enabled 关成 0，
- * delegate 仍指向系统自己的 _UINavigationInteractiveTransition。
- * 1.7.5 把这个 delegate 换成了自建对象 —— 系统交互式返回的过渡收不了尾：
- * 一次手势没滑成，整条导航栈被锁死，连左上角返回键都失效（用户实测）。
- * 正确做法：只把 enabled 打开，delegate 一个字节都不动。 */
+/* ============ 右滑返回（1.7.7 重做） ============
+ * 真机两轮实测结论：
+ *   1.7.5 换掉 delegate → 系统交互式返回收不了尾，栈被锁死；
+ *   1.7.6 只打开 enabled（delegate 保持系统那个）→ 手势能起，但「滑到一半没成」照样锁死。
+ * 也就是说贴吧这套自绘导航条 + Flutter 容器的组合，**系统那套交互式返回本来就不能中途取消**：
+ * 一旦 interactive transition 起了又没完成，transitionCoordinator 挂住，右滑和返回键一起废。
+ * 所以彻底不用系统那套：关掉 interactivePopGestureRecognizer，自己装一个屏幕左缘手势，
+ * 只有「滑完了」才 pop（非交互式）。中途松手＝什么都不做，绝不会留下半截状态。 */
+@interface BTBEdgeBackHandler : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UINavigationController *nav;
+@end
+
+@implementation BTBEdgeBackHandler
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    UINavigationController *n = self.nav;
+    if (!n || n.viewControllers.count < 2) return NO;
+    if (n.transitionCoordinator) return NO;
+    return YES;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return NO;
+}
+- (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    UINavigationController *n = self.nav;
+    if (!n || n.viewControllers.count < 2) return;
+    CGPoint t = [g translationInView:g.view];
+    CGPoint v = [g velocityInView:g.view];
+    /* 只有滑够了才动：横向位移 60pt 以上，或甩得够快 */
+    if (t.x < 60.0 && v.x < 450.0) {
+        BTBLogAlways(@"[my] 右滑未达阈值，忽略（dx=%.0f vx=%.0f）", t.x, v.x);
+        return;
+    }
+    if (n.transitionCoordinator) return;
+    BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
+                 t.x, v.x, (unsigned long)n.viewControllers.count);
+    [n popViewControllerAnimated:YES];
+}
+@end
+
+static char kBTBEdgeBackKey;
+
+static void BTBInstallEdgeBack(UINavigationController *nav) {
+    if (!nav || !nav.view) return;
+    if (objc_getAssociatedObject(nav, &kBTBEdgeBackKey)) return;
+    BTBEdgeBackHandler *h = [[BTBEdgeBackHandler alloc] init];
+    h.nav = nav;
+    UIScreenEdgePanGestureRecognizer *p =
+        [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:h action:@selector(handleEdgePan:)];
+    p.edges = UIRectEdgeLeft;
+    p.delegate = h;
+    p.maximumNumberOfTouches = 1;
+    p.cancelsTouchesInView = NO;
+    p.delaysTouchesBegan = NO;
+    [nav.view addGestureRecognizer:p];
+    objc_setAssociatedObject(nav, &kBTBEdgeBackKey, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    UIGestureRecognizer *sys = nav.interactivePopGestureRecognizer;
+    if (sys && sys.enabled) {
+        sys.enabled = NO;   /* 系统那套会留下半截交互式过渡，关掉 */
+        BTBLogAlways(@"[my] 右滑：已关掉系统 interactivePop，改自建「滑完才 pop」手势（%@）",
+                     NSStringFromClass([nav class]));
+    }
+}
+
 static void BTBMyEnableSwipeBack(UINavigationController *nav) {
-    if (!nav) return;
-    UIGestureRecognizer *g = nav.interactivePopGestureRecognizer;
-    if (!g) {
-        BTBLogAlways(@"[my] 无 interactivePopGestureRecognizer（%@）", NSStringFromClass([nav class]));
-        return;
-    }
-    if (g.enabled) {
-        BTBLogAlways(@"[my] 右滑返回：已启用（delegate=%@ 栈深=%lu）",
-                     g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)",
-                     (unsigned long)nav.viewControllers.count);
-        return;
-    }
-    g.enabled = YES;
-    BTBLogAlways(@"[my] 右滑返回：enabled 0→1（delegate 保持 %@ 栈深=%lu）",
-                 g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)",
-                 (unsigned long)nav.viewControllers.count);
+    BTBInstallEdgeBack(nav);
 }
 
 static void BTBMyPush(UIViewController *vc) {
@@ -636,7 +682,6 @@ static void BTBMyPush(UIViewController *vc) {
         @try { vc.hidesBottomBarWhenPushed = YES; } @catch (NSException *e) { }
         [nav pushViewController:vc animated:YES];
         BTBMyEnableSwipeBack(nav);
-        /* 转场结束后再确认一次（宿主常在 viewDidAppear: 里重新关掉），只补 enabled */
         [nav performSelector:NSSelectorFromString(@"btb_reenableSwipe:") withObject:nil afterDelay:0.7];
     } else {
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -644,20 +689,65 @@ static void BTBMyPush(UIViewController *vc) {
     }
 }
 
-/* 转场结束后再确认一次 enabled；delegate 一律不碰 */
+/* 每个页面出现时再确认一次（宿主新起的 nav 也要装上自建手势） */
 @interface UINavigationController (BTBMySwipe)
 @end
 @implementation UINavigationController (BTBMySwipe)
 - (void)btb_reenableSwipe:(id)unused {
-    UIGestureRecognizer *g = self.interactivePopGestureRecognizer;
-    if (!g) return;
-    if (!g.enabled) {
-        g.enabled = YES;
-        BTBLogAlways(@"[my] 右滑返回：delegate=%@ 又把 enabled 关回去了，再打开",
-                     g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)");
-    }
+    BTBInstallEdgeBack(self);
 }
 @end
+
+/* 关掉「关注按钮文字重叠」的双写：同一容器里出现完全同文本、且位置重叠的多个标签时，
+ * 只留最先加进去的那个（宿主在 cell 复用/状态刷新时会二次 add 一个同文案标签）。 */
+static void BTBMyDedupeLabels(UIView *root) {
+    if (!root) return;
+    NSMutableArray *labels = [NSMutableArray array];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    int guard = 0;
+    while (stack.count && guard++ < 4000) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]]) {
+            /* 按钮内部的 titleLabel 天生和按钮重叠，跳过，只看页面级标签 */
+            BOOL insideButton = [v isKindOfClass:[UILabel class]] &&
+                                [v.superview isKindOfClass:[UIControl class]];
+            if (!insideButton) [labels addObject:v];
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    NSInteger hidden = 0;
+    for (UIView *v in labels) {
+        NSString *t = nil;
+        CGRect f = CGRectZero;
+        if ([v isKindOfClass:[UILabel class]]) {
+            t = ((UILabel *)v).text;
+            f = [v convertRect:v.bounds toView:root];
+        } else {
+            UIButton *b = (UIButton *)v;
+            @try { t = [b titleForState:UIControlStateNormal]; } @catch (NSException *e) { }
+            f = [v convertRect:v.bounds toView:root];
+        }
+        if (!t.length) continue;
+        BOOL dup = NO;
+        for (UIView *k in kept) {
+            NSString *kt = nil;
+            CGRect kf = CGRectZero;
+            if ([k isKindOfClass:[UILabel class]]) { kt = ((UILabel *)k).text; kf = [k convertRect:k.bounds toView:root]; }
+            else { @try { kt = [(UIButton *)k titleForState:UIControlStateNormal]; } @catch (NSException *e) { } kf = [k convertRect:k.bounds toView:root]; }
+            if (![kt isEqualToString:t]) continue;
+            if (!CGRectIntersectsRect(kf, f)) continue;
+            CGFloat iw = CGRectIntersection(kf, f).size.width;
+            if (iw < MIN(kf.size.width, f.size.width) * 0.5) continue;
+            dup = YES;
+            break;
+        }
+        if (dup) { v.hidden = YES; v.alpha = 0.0; hidden++; }
+        else [kept addObject:v];
+    }
+    if (hidden) BTBLogAlways(@"[my] 去重：隐藏 %ld 个重复文案标签（%@）", (long)hidden, NSStringFromClass([root class]));
+}
 
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
     Class c = NSClassFromString(clsName);
@@ -781,7 +871,13 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
             [inv invoke];
             void *ret = NULL; [inv getReturnValue:&ret];
             id out = (__bridge id)ret;
-            if (out) { BTBLogAlways(@"[my] 点击 吧 → 吧列表 %@", NSStringFromClass([out class])); BTBMyPush(out); return; }
+            if (out) {
+                BTBLogAlways(@"[my] 点击 吧 → 吧列表 %@", NSStringFromClass([out class]));
+                BTBMyPush(out);
+                [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:0.6];
+                [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:1.5];
+                return;
+            }
         }
         BTBLogAlways(@"[my] 吧列表页打不开");
         return;
@@ -805,6 +901,9 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
                          kind == BTBMyStatFans ? @"粉丝" : @"关注",
                          NSStringFromClass([out class]), (long)type);
             BTBMyPush(out);
+            /* 宿主会在 cell 刷新时再 add 一个同文案标签，按钮文字就叠在一起 —— 两次去重收尾 */
+            [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:0.6];
+            [out performSelector:NSSelectorFromString(@"btb_dedupeNow") withObject:nil afterDelay:1.5];
             return;
         }
     }
@@ -1331,8 +1430,34 @@ static void BTBMyCaptureProfileObject(id prof) {
     }
 }
 
+/* 任何页面出现 → 给它的 nav 装自建右滑手势（宿主的帖子页/个人主页都走这条路） */
+@interface UIViewController (BTBMyEdgeDecl)
+- (void)btb_edge_viewDidAppear:(BOOL)animated;
+@end
+
+static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
+    [(UIViewController *)self btb_edge_viewDidAppear:animated];   /* 替换选择子 = 原实现 */
+    UINavigationController *nav = [(UIViewController *)self navigationController];
+    if (nav && nav.viewControllers.count > 1) BTBInstallEdgeBack(nav);
+}
+
+/* 关注/粉丝页去重（宿主会在 cell 刷新时再 add 一个同文案标签，字就叠在一起） */
+@interface UIViewController (BTBMyDedupe)
+@end
+@implementation UIViewController (BTBMyDedupe)
+- (void)btb_dedupeNow {
+    BTBMyDedupeLabels(self.view);
+}
+@end
+
 void BTBInstallMyPageHooks(void) {
     BTBMyInstallCountHooks();
+    {
+        BOOL ok = BTBSwizzleImp([UIViewController class], @selector(viewDidAppear:),
+                                NSSelectorFromString(@"btb_edge_viewDidAppear:"),
+                                (IMP)btb_edge_appear_imp);
+        BTBLogAlways(@"[my] 右滑：UIViewController -viewDidAppear 钩子=%s", ok ? "ok" : "fail");
+    }
     Class fv = NSClassFromString(@"FlutterView");
     if (!fv) {
         BTBLogAlways(@"[my] 未找到 FlutterView 类（仍可挂：点 tab 时挂载）");

@@ -1,6 +1,6 @@
 Package: com.ps.baidutbad
 Name: BaiduTBad
-Version: 1.7.2
+Version: 1.7.3
 Architecture: iphoneos-arm64e
 Section: Tweaks
 Depends: mobilesubstrate

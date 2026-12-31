@@ -712,3 +712,30 @@ marks = 收藏。它的方法表有 `marksModel` / `updateMarks` / `updateMarksB
 - 额外接管 `UITableView -layoutSubviews`（**只在祖先类名带 Message 时**才扫），这样滚动出来的新 cell 也会被处理。
 
 产物：`BaiduTBad_1.7.2_RootHide.deb`。
+
+## 1.7.3 (2026-12-31) —— 修 1.7.2 启动崩溃（SIGTRAP）
+
+崩溃栈（用户回传）：
+```
+0 libobjc  objc_opt_respondsToSelector     ← SIGTRAP
+1 Foundation _NSDescriptionWithStringProxyFunc
+5 Foundation +[NSString stringWithFormat:]
+6 BaiduTBad  BTBMyDumpIvars
+7 BaiduTBad  BTBMyCaptureProfileObject
+8 BaiduTBad  btb_pim_setProfile
+```
+
+根因：1.7.2 为了诊断，在 `TBCPersonalInfoModel -setProfile:` 钩子里把对象的所有 ivar 都拿出来，
+对 `@` 型 ivar 还递归取值并用 `%@` 打印子对象类名。宿主的 `@` 型 ivar 里可能放的是 block、
+C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —— 启动前几秒就崩，页面根本没机会出现。
+
+本版三处收紧：
+1. **不再遍历对象指针**：`BTBMyScanNumbers()` 只读数字型 ivar，`@` 型一律跳过；
+2. 子对象只走 **KVC 白名单**（`user` / `profile` / `userInfo` / `userInfoItem` / `taUserInfoItem` / `personalInfo`），
+   KVC 自身有类型检查，失败可 `@try` 兜住；
+3. 删掉 `BTBMyDumpIvars` 与所有 `%@` 形式的子对象打印，日志改成
+   `[my] profile 取数：命中=… 看过=类名.字段…`（只打类名和字段名，不打对象）。
+
+功能与 1.7.2 一致（关注/粉丝/吧走原生模型钩子 + 静默拉取；我的帖子按分段标题定位；消息页扫描扩到子列表）。
+
+产物：`BaiduTBad_1.7.3_RootHide.deb`。

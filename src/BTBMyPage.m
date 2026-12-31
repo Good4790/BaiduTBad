@@ -163,9 +163,10 @@ static UIImage *BTBMySymbol(NSString *name, CGFloat pt);
 static NSDictionary *BTBMyResolveUser(void);
 static NSDictionary *BTBMyResolveCounts(void);
 static void BTBMyCaptureProfileObject(id prof);
+static id BTBMyKVC(id obj, NSString *key);
+static NSArray *BTBMyChildKeys(void);
 static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out);
 static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMutableArray *trace);
-static NSArray *BTBMyDumpIvars(id obj, int depth, NSMutableArray *out);
 static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value);
 static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel);
@@ -813,17 +814,7 @@ static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMuta
         if (!cn) continue;
         NSString *low = [[NSString stringWithUTF8String:cn] lowercaseString];
         const char *enc = ivar_getTypeEncoding(iv);
-        if (enc && enc[0] == '@') {
-            if (depth < 3 &&
-                ([low rangeOfString:@"user"].location != NSNotFound ||
-                 [low rangeOfString:@"profile"].location != NSNotFound ||
-                 [low rangeOfString:@"infoitem"].location != NSNotFound)) {
-                id child = nil;
-                @try { child = object_getIvar(obj, iv); } @catch (NSException *e) { child = nil; }
-                if (child) BTBMyScanNumbers(child, depth + 1, out, trace);
-            }
-            continue;
-        }
+        if (enc && enc[0] == '@') continue;   /* 对象 ivar 不碰 */
         int kind = BTBMyClassifyIvar(low);
         if (!kind) continue;
         long long v = 0;
@@ -851,7 +842,13 @@ static NSDictionary *BTBMyResolveCounts(void) {
 
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSMutableArray *trace = [NSMutableArray array];
-    if (prof) BTBMyScanNumbers(prof, 0, d, trace);
+    if (prof) {
+        BTBMyScanNumbers(prof, 0, d, trace);
+        for (NSString *key in BTBMyChildKeys()) {
+            id child = BTBMyKVC(prof, key);
+            if (child) BTBMyScanNumbers(child, 1, d, trace);
+        }
+    }
 
     /* 「吧」= 关注的吧条数 */
     if (!d[@"forum"]) {
@@ -1095,49 +1092,29 @@ static void BTBMyInstallCountHooks(void) {
     }
 }
 
-/* 把一个 profile 对象（含 user / profile / *InfoItem 子对象）里的数字全挖出来并缓存 */
+/* 把 profile 里的数字挖出来：**只读数字型 ivar，绝不拿对象指针乱爬**
+ * 1.7.2 就崩在这里：@ 型 ivar 里可能是 block / 悬空指针，用 %@ 打印会走 objc_opt_respondsToSelector → SIGTRAP。
+ * 子对象只走 KVC 白名单（KVC 自己做类型检查，且能 @try 兜住）。 */
+static NSArray *BTBMyChildKeys(void) {
+    return @[ @"user", @"profile", @"userInfo", @"userInfoItem", @"taUserInfoItem", @"personalInfo" ];
+}
+
 static void BTBMyCaptureProfileObject(id prof) {
     if (!prof) return;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSMutableArray *trace = [NSMutableArray array];
+    NSMutableArray *seen = [NSMutableArray arrayWithObject:NSStringFromClass([prof class])];
     BTBMyScanNumbers(prof, 0, d, trace);
+    for (NSString *key in BTBMyChildKeys()) {
+        id child = BTBMyKVC(prof, key);
+        if (!child) continue;
+        [seen addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([prof class]), key]];
+        BTBMyScanNumbers(child, 1, d, trace);
+    }
     if (d.count) BTBProfileCountsMerge(d);
-    static NSString *sLastDump = nil;
-    NSString *dump = [NSString stringWithFormat:@"%@", [BTBMyDumpIvars(prof, 0, [NSMutableArray array]) componentsJoinedByString:@","]];
-    if (![dump isEqualToString:sLastDump ?: @""]) {
-        sLastDump = dump;
-        BTBLogAlways(@"[my] profile 结构：%@", dump.length > 700 ? [dump substringToIndex:700] : dump);
-    }
-    if (!d.count) BTBLogAlways(@"[my] profile 里没挖到数字（%@）", NSStringFromClass([prof class]));
-}
-
-/* 诊断用：打印对象的 ivar 名 + 对象类名（两层） */
-static NSArray *BTBMyDumpIvars(id obj, int depth, NSMutableArray *out) {
-    if (!obj || depth > 1) return out;
-    unsigned int cnt = 0;
-    Ivar *ivs = class_copyIvarList(object_getClass(obj), &cnt);
-    if (!ivs) return out;
-    NSString *owner = NSStringFromClass([obj class]);
-    for (unsigned int k = 0; k < cnt && out.count < 60; k++) {
-        const char *cn = ivar_getName(ivs[k]);
-        if (!cn) continue;
-        const char *enc = ivar_getTypeEncoding(ivs[k]);
-        if (enc && enc[0] == '@') {
-            id child = nil;
-            @try { child = object_getIvar(obj, ivs[k]); } @catch (NSException *e) { child = nil; }
-            if (child) {
-                [out addObject:[NSString stringWithFormat:@"%@.%@=%@(对象)", owner, cn, NSStringFromClass([child class])]];
-                if (depth == 0) BTBMyDumpIvars(child, depth + 1, out);
-            }
-        } else if (enc) {
-            long long v = 0;
-            if (BTBMyNumFromIvar(obj, ivs[k], &v)) {
-                [out addObject:[NSString stringWithFormat:@"%@.%s=%lld", owner, cn, v]];
-            }
-        }
-    }
-    free(ivs);
-    return out;
+    BTBLogAlways(@"[my] profile 取数：命中=%@ 看过=%@",
+                 trace.count ? [trace componentsJoinedByString:@","] : @"无",
+                 [seen componentsJoinedByString:@","]);
 }
 
 void BTBInstallMyPageHooks(void) {

@@ -315,3 +315,32 @@ TBCTabBar 375x83@0,729
 3. `BTBTabVisualApply` 里也同步改成槽位重排，不再调用拉宽版本。
 
 产物：`BaiduTBad_1.2.8_RootHide.deb`（58,968 字节）。1.2.7 归入 `archive/`。
+
+## 1.2.9 (2026-12-31) —— 红点跟随消息；按钮内部重新 layout
+
+1.2.8 的 `[probe]` 窗口树确认了两件事：
+
+```
+TBCTabBar
+  UITabBarButton 71x48@11,1   「首页」
+  TBCNavigationBarBadgeView 16x16@268,2   ← 红点是 bar 的直接子视图，不属于按钮
+  UITabBarButton 71x48@105,1  「进吧」
+  UITabBarButton 71x48@199,1  「消息」
+  UITabBarButton 71x48@293,1  「我的」
+  UITabBarButton [hid]71x48@152,1 「频道」
+```
+
+- 按钮已经按 4 槽均分到位（中心 46.5 / 140.5 / 234.5 / 328.5，理想值 46.9 / 140.6 / 234.4 / 328.1）。
+- **红点 `TBCNavigationBarBadgeView` 是 `TBCTabBar` 的直接子视图**，由 `TBCTabBarController -layoutBadge`
+  按「5 槽」坐标摆。我们把「消息」从 x=227 挪到 x=199，红点还留在 268 → 看起来红点飘在按钮右外侧。
+- 另外 `UITabBarButtonLabel` 的坐标变成了 `@0,0`：只改 `center` 不会让 `UITabBarButton`
+  重新布局它的图标/文字。
+
+### 改法
+
+1. 每次底栏 `layoutSubviews`（UIKit 已按 5 槽摆好、红点也在原槽位）时，**先**为每个红点找最近的可见按钮，
+   记下横向偏移 `dx`；**再**把按钮中心挪到 4 槽中心；最后按 `新按钮中心 + dx` 放回红点。
+   因为 `dx` 是在 UIKit 原始布局上算的，下一轮 layout 仍然稳定，不会逐次漂移。
+2. 挪完中心后对该按钮 `setNeedsLayout` + `layoutIfNeeded`，让 `UITabBarButton` 自己把图标/文字重新居中。
+
+产物：`BaiduTBad_1.2.9_RootHide.deb`。1.2.8 归入 `archive/`。

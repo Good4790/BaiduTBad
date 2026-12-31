@@ -267,6 +267,7 @@ static void BTBTabRedistribute(UIView *bar) {
    只隐藏 UITabBarButton 是没用的 —— UITabBar 每次 layout 都会重新摆 5 个按钮，
    洞留在原地，这正是 1.2.5 日志里"移除成功"但界面没排版的原因。 */
 static BOOL gBTBTabItemsForbiddenLogged = NO;
+static BOOL gBTBTabBadgeLogged = NO;
 
 /* UITabBar 被 UITabBarController 管理时，setItems: 会抛
    "Directly modifying a tab bar managed by a tab bar controller is not allowed."——
@@ -295,6 +296,9 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     if (btns.count < 2) return;
     [btns sortUsingFunction:BTBTabByX context:NULL];
 
+    /* 先按「UIKit 刚摆好的 5 槽」记录红点归属：红点是 bar 的直接子视图
+       （TBCNavigationBarBadgeView），由 TBCTabBarController 按 5 槽坐标摆，
+       我们挪了按钮它是不会跟着走的 —— 必须自己带上。 */
     NSMutableArray *vis = [NSMutableArray array];
     for (UIView *b in btns) {
         NSString *t = BTBTabLabelIn(b, 0);
@@ -303,16 +307,50 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     }
     if (vis.count < 2) return;
 
+    NSMutableArray *badges = [NSMutableArray array];
+    NSMutableArray *deltas = [NSMutableArray array];
+    NSMutableArray *owners = [NSMutableArray array];
+    for (UIView *sv in bar.subviews) {
+        if ([NSStringFromClass([sv class]) rangeOfString:@"Badge" options:NSCaseInsensitiveSearch].location == NSNotFound)
+            continue;
+        if (sv.hidden) continue;
+        /* 找当前（UIKit 原始 5 槽）离它最近的那个可见按钮，记下横向偏移 */
+        UIView *best = nil;
+        CGFloat bestD = 1e9;
+        for (UIView *b in vis) {
+            CGFloat d = fabs(sv.center.x - b.center.x);
+            if (d < bestD) { bestD = d; best = b; }
+        }
+        if (!best || bestD > bar.bounds.size.width * 0.25) continue;
+        [badges addObject:sv];
+        [deltas addObject:@(sv.center.x - best.center.x)];
+        [owners addObject:best];
+    }
+
     CGFloat barW = bar.bounds.size.width;
     CGFloat slot = barW / (CGFloat)vis.count;
     for (NSUInteger i = 0; i < vis.count; i++) {
         UIView *b = [vis objectAtIndex:i];
-        CGRect f = b.frame;
         CGFloat cx = slot * ((CGFloat)i + 0.5);
-        CGFloat nx = cx - f.size.width * 0.5;
-        if (fabs(b.center.x - cx) < 0.5) continue;
-        b.center = CGPointMake(cx, b.center.y);
-        (void)nx;
+        if (fabs(b.center.x - cx) >= 0.5) b.center = CGPointMake(cx, b.center.y);
+        /* 只挪中心、尺寸不变；但 UITabBarButton 的图标/文字不会自动重排，
+           必须让它自己再 layout 一次，否则文字会停在 (0,0)。 */
+        [b setNeedsLayout];
+        [b layoutIfNeeded];
+    }
+
+    for (NSUInteger i = 0; i < badges.count; i++) {
+        UIView *bg = [badges objectAtIndex:i];
+        UIView *owner = [owners objectAtIndex:i];
+        CGFloat dx = [[deltas objectAtIndex:i] doubleValue];
+        CGFloat target = owner.center.x + dx;
+        if (fabs(bg.center.x - target) >= 0.5)
+            bg.center = CGPointMake(target, bg.center.y);
+    }
+    if (!gBTBTabBadgeLogged && badges.count) {
+        gBTBTabBadgeLogged = YES;
+        BTBLogAlways(@"[tab] 红点跟随：%lu 个红点已按所属按钮重定位（按钮中心均分后）",
+                     (unsigned long)badges.count);
     }
 }
 

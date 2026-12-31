@@ -1115,3 +1115,9 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
   - `Ended`：`dx > 0.33W` 或 `vx > 500(且 dx>30)` 判为通过 → `UIView` 0.24s easeOut 把当前页滑到 W、下层归零，动画结束后再 `popViewControllerAnimated:NO`（跳变被动画遮住）；否则 0.2s 回弹。
   - 成功后仍先走宿主的 `navigationViewDidClickBackButton:` / `onBack`（页面自己收尾），并保留 `verifyBack:` 兜底。
   - 0.25s 去抖、`BTBMyUnstickNavState`（尝试右滑/手势开始/pop 前）全部保留。
+
+## 1.8.9
+- 用户反馈 1.8.8「动画不跟手」：拖动过程中页面不跟手指走，只在松手后才动。1.8.8 真机日志证据：整段只有 `手势开始` 与 `松手 dx=… 判=…`，`translation` 从 Began 的 4 一路涨到松手的 190——手势本身在持续上报，说明 `Changed` 走了但**写上去的 transform 被宿主布局每帧抹掉**，用户看到的就是"不跟手、松手才动"。
+- 修法：加 `CADisplayLink`（mainRunLoop / NSRunLoopCommonModes）每帧核对 `gAniTop.view.transform.tx` 与目标 `gAniDX`，偏差 >0.4pt 就重贴（连同下层 -0.28W 的偏移），从根本上压住宿主的 layout 覆盖；手势开始即起，松手/回弹/完成即停。
+- `Changed` 增加限流跟踪日志：`右滑跟踪 dx=… 贴上=… 顶层父=…`，可直接判断"贴上了却被抹"还是"根本没贴"。
+- 修正 `%s` 传中文导致的日志乱码（改用 `%@`）。

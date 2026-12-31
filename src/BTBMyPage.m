@@ -643,6 +643,33 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
     }
 }
 
+/* ---------- 自建跟手返回动画状态 ---------- */
+static __unsafe_unretained UINavigationController *gAniNav = nil;
+static __unsafe_unretained UIViewController *gAniTop = nil;
+static __unsafe_unretained UIViewController *gAniBelow = nil;
+static BOOL gAniReady = NO;
+static BOOL gAniOwnBelow = NO;
+static CGRect gAniBelowFrame = {0};
+static CGFloat gAniW = 375.0;
+static CGFloat gAniDX = 0;
+static CADisplayLink *gAniLink = nil;
+
+@interface BTBMySwipeTicker : NSObject
+- (void)tick:(CADisplayLink *)l;
+@end
+@implementation BTBMySwipeTicker
+- (void)tick:(CADisplayLink *)l {
+    if (!gAniReady || !gAniTop) { [l invalidate]; gAniLink = nil; return; }
+    @try {
+        CGFloat tx = gAniTop.view.transform.tx;
+        if (fabs(tx - gAniDX) > 0.4) {         /* 被宿主 layout 抹掉/没贴上，立刻补 */
+            gAniTop.view.transform = CGAffineTransformMakeTranslation(gAniDX, 0);
+            if (gAniBelow) gAniBelow.view.transform =
+                CGAffineTransformMakeTranslation(gAniDX * 0.28 - 0.28 * gAniW, 0);
+        }
+    } @catch (NSException *e) { }
+}
+@end
 @interface BTBEdgeBackHandler : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UINavigationController *nav;
 @property (nonatomic, weak) UINavigationController *pendingNav;
@@ -754,13 +781,18 @@ static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
 /* 宿主返回没生效（栈没变）就兜底 pop 一次 */
 
 /* ---------- 自建跟手返回动画（不依赖 UIKit 交互式转场，不会有取消中间态） ---------- */
-static __unsafe_unretained UINavigationController *gAniNav = nil;
-static __unsafe_unretained UIViewController *gAniTop = nil;
-static __unsafe_unretained UIViewController *gAniBelow = nil;
-static BOOL gAniReady = NO;
-static BOOL gAniOwnBelow = NO;
-static CGRect gAniBelowFrame = {0};
-static CGFloat gAniW = 375.0;
+
+static BTBMySwipeTicker *gAniTicker = nil;
+
+static void BTBMySwipeStartTicker(void) {
+    if (gAniLink) return;
+    if (!gAniTicker) gAniTicker = [BTBMySwipeTicker new];
+    gAniLink = [CADisplayLink displayLinkWithTarget:gAniTicker selector:@selector(tick:)];
+    [gAniLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+static void BTBMySwipeStopTicker(void) {
+    if (gAniLink) { [gAniLink invalidate]; gAniLink = nil; }
+}
 
 static void BTBMySwipeReset(void) {
     @try { if (gAniTop) gAniTop.view.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
@@ -771,6 +803,8 @@ static void BTBMySwipeReset(void) {
             bv.frame = gAniBelowFrame;
         } @catch (NSException *e) { }
     }
+    BTBMySwipeStopTicker();
+    gAniDX = 0;
     gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
 }
 
@@ -809,6 +843,8 @@ static void BTBMySwipeApply(CGFloat dx) {
     if (!gAniReady || !gAniTop) return;
     if (dx < 0) dx = 0;
     if (dx > gAniW) dx = gAniW;
+    gAniDX = dx;
+    BTBMySwipeStartTicker();
     @try {
         gAniTop.view.transform = CGAffineTransformMakeTranslation(dx, 0);
         if (gAniBelow) {
@@ -823,6 +859,8 @@ static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
     if (!gAniReady || gAniNav != n) { if (done) done(); return; }
     UIViewController *top = gAniTop;
     CGFloat w = gAniW;
+    BTBMySwipeStopTicker();
+    gAniDX = w;
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
             top.view.transform = CGAffineTransformMakeTranslation(w, 0);
@@ -838,12 +876,16 @@ static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
                 bv.frame = gAniBelowFrame;
             }
         } @catch (NSException *e) { }
+        BTBMySwipeStopTicker();
+        gAniDX = 0;
         gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
         if (done) done();
     }];
 }
 
 static void BTBMySwipeRollback(void) {
+    BTBMySwipeStopTicker();
+    gAniDX = 0;
     if (!gAniReady) return;
     UIViewController *top = gAniTop;
     [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
@@ -944,9 +986,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         BTBMyUnstickNavState(bn, @"手势开始");
         BTBMyLogNav(bn, @"手势开始");
         BOOL prep = (!self.verticalSession && bn && bn.viewControllers.count >= 2) ? BTBMySwipePrepare(bn) : NO;
-        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s 跟手=%s）",
+        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f 竖向=%@ 跟手=%@）",
                      NSStringFromClass([g class]), t0.x, t0.y,
-                     self.verticalSession ? " 竖向，忽略" : "", prep ? "就绪" : "无");
+                     self.verticalSession ? @"是" : @"否", prep ? @"就绪" : @"无");
         return;
     }
     if (st == UIGestureRecognizerStateChanged) {
@@ -957,7 +999,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
             if (!BTBMySwipePrepare(cn)) return;
             BTBLogAlways(@"[my] 右滑：跟手延迟就绪（%@）", NSStringFromClass([cn class]));
         }
-        BTBMySwipeApply([g translationInView:g.view].x);
+        static int sTrack = 0;
+        sTrack++;
+        CGFloat ddx = [g translationInView:g.view].x;
+        BTBMySwipeApply(ddx);
+        if (sTrack % 8 == 1 || ddx > 200)
+            BTBLogAlways(@"[my] 右滑跟踪 dx=%.0f 贴上=%.0f 顶层父=%@",
+                         ddx, gAniTop ? gAniTop.view.transform.tx : -1,
+                         gAniTop ? NSStringFromClass([gAniTop.view.superview class]) : @"-");
         return;
     }
     if (st == UIGestureRecognizerStateCancelled || st == UIGestureRecognizerStateFailed) {

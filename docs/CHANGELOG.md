@@ -1099,3 +1099,10 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 双方都是普通标签时留蓝色分量高的。
 
 产物：`BaiduTBad_1.8.0_RootHide.deb`。
+
+## 1.8.7
+- 用户反馈 1.8.6「解卡太慢」：锁死后第一反应是立刻再滑一次，而 1.5s 心跳 + 0.9s 去抖正好把这次重试吃掉（1.8.3/1.8.4 日志里可见 `0.9s 内重复触发，忽略`）。
+- 去抖 0.9s → **0.25s**；看门狗 1.5s → **0.3s**。
+- 解卡时机前移到「用户一动手」：`gestureRecognizerShouldBegin` 与 `Began` 里先清残留（尝试右滑 / 手势开始），不必等心跳。
+- 解卡后再次强制 `fullscreenPopGestureRecognizer.enabled = NO`，避免 `resumePopGesture`/`configPopGesture` 把宿主交互式手势放回来又造出取消中间态。
+- 解卡日志限流 2s（1.8.6 日志里 isPopping 常态为 1，每 1.5s 刷一条无意义）。

@@ -721,8 +721,21 @@ static BOOL BTBMyUnstickNavState(UINavigationController *n, NSString *why) {
         if ([n respondsToSelector:NSSelectorFromString(@"configPopGesture")])
             [n performSelector:NSSelectorFromString(@"configPopGesture")];
     } @catch (NSException *e) { }
-    BTBLogAlways(@"[my] 右滑解卡（%@）：清掉 isPopping=%d isPopAnimating=%d 并让宿主重新评估滑动返回",
-                 why, (int)popping, (int)animating);
+    /* 解卡后别把宿主的交互式手势一起放回来：它一被取消就又锁栈，我们只走非交互 pop */
+    @try {
+        UIGestureRecognizer *hg = nil;
+        if ([n respondsToSelector:NSSelectorFromString(@"fullscreenPopGestureRecognizer")])
+            hg = [n valueForKey:@"fullscreenPopGestureRecognizer"];
+        if (hg && hg.enabled) hg.enabled = NO;
+    } @catch (__unused NSException *e) {}
+
+    static CFAbsoluteTime sLastLog = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - sLastLog > 2.0 || animating) {
+        sLastLog = now;
+        BTBLogAlways(@"[my] 右滑解卡（%@）：清掉 isPopping=%d isPopAnimating=%d 并让宿主重新评估滑动返回",
+                     why, (int)popping, (int)animating);
+    }
     return YES;
 }
 
@@ -802,6 +815,7 @@ static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
         [n performSelector:NSSelectorFromString(@"btb_unstickNav") withObject:nil afterDelay:0.8];
         return NO;
     }
+    BTBMyUnstickNavState(n, @"尝试右滑");              /* 用户一动手就先清残留，别让他等 */
     BTBLogAlways(@"[my] 右滑：shouldBegin 通过（%@ 栈深=%lu）", NSStringFromClass([g class]), (unsigned long)n.viewControllers.count);
     return YES;
 }
@@ -823,7 +837,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     if (g.state == UIGestureRecognizerStateBegan) {
         CGPoint t0 = [g translationInView:g.view];
         self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
-        BTBMyLogNav([self navOfGesture:g] ?: [self currentNav], @"手势开始");
+        UINavigationController *bn = [self navOfGesture:g] ?: [self currentNav];
+        BTBMyUnstickNavState(bn, @"手势开始");
+        BTBMyLogNav(bn, @"手势开始");
         BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s）",
                      NSStringFromClass([g class]), t0.x, t0.y, self.verticalSession ? " 竖向，忽略" : "");
         return;
@@ -843,8 +859,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     static CFAbsoluteTime gLastPop = 0;
     static __unsafe_unretained UINavigationController *gLastNav = nil;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (n == gLastNav && now - gLastPop < 0.9) {
-        BTBLogAlways(@"[my] 右滑：0.9s 内重复触发，忽略");
+    if (n == gLastNav && now - gLastPop < 0.25) {
+        BTBLogAlways(@"[my] 右滑：0.25s 内重复触发，忽略");
         return;
     }
     gLastPop = now; gLastNav = n;
@@ -2121,10 +2137,10 @@ void BTBInstallMyPageHooks(void) {
         static NSTimer *timer = nil;
         if (!wd) {
             wd = [[BTBMyNavWatchdog alloc] init];
-            timer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:wd
+            timer = [NSTimer scheduledTimerWithTimeInterval:0.3 target:wd
                                                    selector:@selector(tick:)
                                                    userInfo:nil repeats:YES];
-            BTBLogAlways(@"[my] 右滑：卡死看门狗已启动（每 1.5s 体检一次导航栈残留标志）");
+            BTBLogAlways(@"[my] 右滑：卡死看门狗已启动（每 0.3s 体检一次，用户一动手也会立刻解卡）");
         }
     }
     BTBMyInstallCountHooks();

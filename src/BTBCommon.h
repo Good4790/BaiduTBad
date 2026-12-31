@@ -31,8 +31,13 @@ typedef NS_ENUM(NSInteger, BTBRule) {
 extern BOOL BTBEnabled;           /* 总开关，默认 YES */
 extern BOOL BTBFilterVideoThread; /* 拦截推荐页视频帖，默认 YES（同 Loon 参数默认 true） */
 extern BOOL BTBDebugLog;          /* 详细日志，默认 NO */
+extern BOOL BTBHideVideoTab;      /* 去掉底栏「视频」并重排，默认 YES */
+extern BOOL BTBSlimPersonal;      /* 「我的」页只留三个入口 + 去创作中心胶囊，默认 YES */
 
 void BTBLoadConfig(void);
+/* UI 侧改造（BTBTabs.m / BTBPersonal.m） */
+void BTBInstallTabHooks(void);
+void BTBInstallPersonalHooks(void);
 /* 实际写入的日志路径（沙盒里可能落到 /var/tmp 或 App 容器 tmp） */
 NSString *BTBLogPathNow(void);
 void BTBLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);

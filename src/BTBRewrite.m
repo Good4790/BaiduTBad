@@ -53,6 +53,8 @@ void BTBLoadConfig(void) {
     if (prefs[@"Enabled"]) BTBEnabled = [prefs[@"Enabled"] boolValue];
     if (prefs[@"FilterVideoThread"]) BTBFilterVideoThread = [prefs[@"FilterVideoThread"] boolValue];
     if (prefs[@"DebugLog"]) BTBDebugLog = [prefs[@"DebugLog"] boolValue];
+    if (prefs[@"HideVideoTab"]) BTBHideVideoTab = [prefs[@"HideVideoTab"] boolValue];
+    if (prefs[@"SlimPersonal"]) BTBSlimPersonal = [prefs[@"SlimPersonal"] boolValue];
 }
 
 /* ---------------- 日志 ---------------- */
@@ -301,8 +303,152 @@ static NSArray<NSString *> *BTBProfileDeleteKeys(void) {
              @"duxiaoman", @"namoaixud_entry"];
 }
 
+
+/* ---- 「我的」页入口白名单（只留 我的帖子 / 我的收藏 / 浏览历史） ---- */
+
+static NSArray<NSString *> *BTBProfileKeepTitleSeeds(void) {
+    return @[@"我的帖子", @"我的贴子", @"我的收藏", @"浏览历史"];
+}
+
+static NSArray<NSString *> *BTBProfileDropTitleSeeds(void) {
+    return @[@"有钱花", @"度小满", @"游戏中心", @"游戏大厅", @"会员中心", @"我的礼物",
+             @"卡包", @"直播", @"话题", @"服务中心", @"免流量", @"更多", @"预约管理",
+             @"领话费", @"短故事", @"创作中心"];
+}
+
+/* 返回 0/1/2 表示"要保留"的排序位，-1 表示不保留 */
+static NSInteger BTBProfileTitleRank(NSString *title) {
+    if (![title isKindOfClass:[NSString class]] || title.length == 0) return -1;
+    if ([title rangeOfString:@"我的帖子"].location != NSNotFound ||
+        [title rangeOfString:@"我的贴子"].location != NSNotFound) return 0;
+    if ([title rangeOfString:@"我的收藏"].location != NSNotFound) return 1;
+    if ([title rangeOfString:@"浏览历史"].location != NSNotFound) return 2;
+    return -1;
+}
+
+static NSString *BTBProfileEntryTitle(NSDictionary *d) {
+    for (NSString *k in @[@"title", @"name", @"text", @"title_text"]) {
+        id v = d[k];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    }
+    return nil;
+}
+
+static BOOL BTBProfileTitleIn(NSString *title, NSArray<NSString *> *seeds) {
+    for (NSString *s in seeds) {
+        if ([title rangeOfString:s].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+/* 把「我的收藏」的图标/样式字段抄到「我的帖子」，只抄外观、不抄跳转 */
+static void BTBProfileCopyStyle(NSMutableDictionary *dst, NSDictionary *src) {
+    if (!dst || !src) return;
+    for (NSString *k in src) {
+        NSString *lk = [k lowercaseString];
+        BOOL look = ([lk rangeOfString:@"icon"].location != NSNotFound ||
+                     [lk rangeOfString:@"img"].location != NSNotFound ||
+                     [lk rangeOfString:@"pic"].location != NSNotFound ||
+                     [lk rangeOfString:@"style"].location != NSNotFound ||
+                     [lk rangeOfString:@"color"].location != NSNotFound ||
+                     [lk rangeOfString:@"corner"].location != NSNotFound);
+        BOOL jump = ([lk rangeOfString:@"jump"].location != NSNotFound ||
+                     [lk rangeOfString:@"link"].location != NSNotFound ||
+                     [lk rangeOfString:@"scheme"].location != NSNotFound ||
+                     [lk rangeOfString:@"href"].location != NSNotFound);
+        if (look && !jump) dst[k] = src[k];
+    }
+    BTBLogEvent(@"[profile] 我的帖子样式已对齐我的收藏（抄 %lu 个外观字段）",
+                (unsigned long)src.count);
+}
+
+/* 过滤"入口数组"：含保留项或黑名单项才动手，避免误伤无关列表 */
+static NSMutableArray *BTBProfileFilterEntryArray(NSArray *arr, BOOL *changed) {
+    if (![arr isKindOfClass:[NSArray class]] || arr.count == 0) return nil;
+
+    BOOL relevant = NO;
+    NSMutableArray *keep = [NSMutableArray array];
+    NSDictionary *fav = nil;
+    for (id it in arr) {
+        if (![it isKindOfClass:[NSDictionary class]]) continue;
+        NSString *t = BTBProfileEntryTitle(it);
+        if (!t) continue;
+        if (BTBProfileTitleIn(t, BTBProfileKeepTitleSeeds()) ||
+            BTBProfileTitleIn(t, BTBProfileDropTitleSeeds())) relevant = YES;
+        if (BTBProfileTitleRank(t) >= 0) [keep addObject:it];
+        if (!fav && [t rangeOfString:@"我的收藏"].location != NSNotFound) fav = it;
+    }
+    if (!relevant || keep.count == arr.count) return nil;
+
+    /* 按 帖子 → 收藏 → 浏览 排序（手写三桶，避免 block） */
+    NSMutableArray *sorted = [NSMutableArray arrayWithCapacity:keep.count];
+    for (NSInteger want = 0; want <= 2; want++) {
+        for (id it in keep) {
+            if (BTBProfileTitleRank(BTBProfileEntryTitle(it)) == want) [sorted addObject:it];
+        }
+    }
+    keep = sorted;
+
+    if (fav) {
+        for (id it in keep) {
+            if (![it isKindOfClass:[NSMutableDictionary class]]) continue;
+            NSString *t = BTBProfileEntryTitle(it);
+            if (BTBProfileTitleRank(t) == 0) BTBProfileCopyStyle(it, fav);
+        }
+    }
+    if (changed) *changed = YES;
+    return keep;
+}
+
+/* 递归扫整棵树：入口数组过滤 + 删创作中心胶囊键 */
+static void BTBProfileSweep(id node, int depth, NSUInteger *hits) {
+    if (!node || depth > 8 || !hits) return;
+    if ([node isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *d = (NSMutableDictionary *)node;
+        NSMutableArray *dead = nil;
+        for (NSString *k in [d allKeys]) {
+            NSString *lk = [k lowercaseString];
+            BOOL creator = ([lk rangeOfString:@"creator"].location != NSNotFound ||
+                            [lk rangeOfString:@"creation"].location != NSNotFound ||
+                            [lk rangeOfString:@"create_center"].location != NSNotFound ||
+                            [lk rangeOfString:@"writer_center"].location != NSNotFound);
+            if (creator) {
+                if (!dead) dead = [NSMutableArray array];
+                [dead addObject:k];
+                continue;
+            }
+            id v = d[k];
+            if ([v isKindOfClass:[NSMutableArray class]]) {
+                BOOL ch = NO;
+                NSMutableArray *f = BTBProfileFilterEntryArray(v, &ch);
+                if (f) { d[k] = f; (*hits)++; }
+                else BTBProfileSweep(v, depth + 1, hits);
+            } else if ([v isKindOfClass:[NSMutableDictionary class]] ||
+                       [v isKindOfClass:[NSArray class]]) {
+                BTBProfileSweep(v, depth + 1, hits);
+            }
+        }
+        if (dead.count) {
+            [d removeObjectsForKeys:dead];
+            BTBLogEvent(@"[profile] 删除创作中心胶囊相关键：%@", [dead componentsJoinedByString:@","]);
+        }
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) {
+            if ([v isKindOfClass:[NSMutableDictionary class]] || [v isKindOfClass:[NSArray class]])
+                BTBProfileSweep(v, depth + 1, hits);
+        }
+    }
+}
+
 static NSMutableDictionary *BTBRewriteProfile(NSMutableDictionary *root) {
     BTBDelKeys(root, BTBProfileDeleteKeys());
+
+    /* 只留三个入口：我的帖子 / 我的收藏 / 浏览历史；并去掉创作中心胶囊 */
+    if (BTBSlimPersonal) {
+        NSUInteger hits = 0;
+        BTBProfileSweep(root, 0, &hits);
+        BTBLogEvent(@"[profile] 入口白名单命中 %lu 个列表", (unsigned long)hits);
+    }
 
     NSMutableDictionary *user = BTBDictAt(root, @"user", NO);
     if (user) [user removeObjectForKey:@"consume_info"];

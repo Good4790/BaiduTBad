@@ -14,3 +14,36 @@
   `excellent/personalized`、`frs/threadlist`、`frs/generalTabList`，全部按线格式定点删字段。
 - 安全：消息类型自检不过就原样放行；内部会话 bypass 注入 + 请求打标记双保险防递归。
 - 交付：`BaiduTBad_1.0.0_RootHide.deb`（`iphoneos-arm64e`，`var/jb/Library/MobileSubstrate/DynamicLibraries/`）。
+
+## 1.1.0 (2026-12-31)
+
+从「纯网络层去广告」扩展到「界面精简」，新增两个 UI 侧模块（不改动 1.0.0 的任何网络规则）：
+
+### 底栏去掉「视频」并重排（`src/BTBTabs.m`）
+
+- 宿主 `TBCTabBarController` 是 `UITabBarController` 子类，底栏项就是 `viewControllers`。
+- 钩 `-setViewControllers:animated:`（入口过滤，来一次滤一次）、`-viewDidLoad`、`-viewDidLayoutSubviews`
+  （兜底重排）；判定「视频」用**类名含 `Video`** 或 **tabBarItem.title 含「视频」** 双条件。
+- 去掉后调宿主自己的 `layoutTabBarUI` / `relayoutAllTabsVC` / `layoutTabbar` / `layoutFirstTabVC` / `layoutBadge`，
+  再 `setNeedsLayout` 底栏，保证 4 项等分不留空位。
+- 选中项做了下标重映射：原来选中的 VC 还在就保持选中，否则回到第 0 项。
+
+### 「我的」页只留三个入口 + 去创作中心胶囊（`src/BTBRewrite.m` + `src/BTBPersonal.m`）
+
+- 主路径在 JSON：`/c/u/user/profile` 里**递归**扫所有「入口数组」（元素是带 `title`/`name` 的字典），
+  只要这个数组里出现保留项或黑名单项，就按白名单裁到 **我的帖子 → 我的收藏 → 浏览历史** 三项并重排；
+  同时删除键名含 `creator` / `creation` / `create_center` / `writer_center` 的创作中心胶囊字段。
+- 「我的帖子」外观对齐「我的收藏」：把收藏项里含 `icon`/`img`/`pic`/`style`/`color`/`corner` 的字段抄过去，
+  排除含 `jump`/`link`/`scheme`/`href` 的跳转字段（保证点进去还是我的帖子）。
+- 兜底在视图层：`TBCDynamicPersonalViewController` / `TBCRebornPersonalHomeViewController` /
+  `TBCRebornPersonalTabController` / `TBCDynamicPersonalFunctionsView` 上按**中文文案**藏掉创作中心胶囊与
+  黑名单入口（有钱花/度小满/游戏中心/会员中心/我的礼物/卡包/直播/话题/服务中心/免流量/更多），
+  并对「我的帖子」的 `UIImageView` 直接复制「我的收藏」的图标。每个实例最多 3 轮，不做周期扫描。
+- `DebugLog=YES` 时打印一次「我的」页视图树采样（类名/尺寸/坐标/文案，≤160 节点），便于真机对准。
+
+### 其它
+
+- 新增配置键：`HideVideoTab`（默认 YES）、`SlimPersonal`（默认 YES）。
+- 继承方法的钩子一律走 `class_addMethod` 覆盖，避免 `method_setImplementation` 改到
+  `UITabBarController` / `UIView` 这类父类而影响整个 App。
+- 交付：`BaiduTBad_1.1.0_RootHide.deb`（41,384 字节）。1.0.0 的 deb 移到 `archive/`。

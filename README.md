@@ -56,6 +56,26 @@ protobuf 具体删什么（字段号取自 `tieba-proto.js` 的 schema）：
 - `Personalized`：`bannerList.app[].goods_info`、`threadList[]` 的直播帖/视频帖、`live_answer(17)`
 - `ThreadList` / `GeneralTabList`：`bannerList.app[].goods_info` / `app_list[].goods_info`
 
+
+## 界面精简（1.1.0 起）
+
+| 需求 | 落点 | 说明 |
+| --- | --- | --- |
+| 底栏去掉「视频」并重排 | `src/BTBTabs.m` | 钩 `TBCTabBarController` 的 `setViewControllers:animated:` / `viewDidLoad` / `viewDidLayoutSubviews`，去掉后调宿主自己的 `layoutTabBarUI` 等重排方法 |
+| 「我的」页只留三个入口 | `src/BTBRewrite.m`（JSON）+ `src/BTBPersonal.m`（兜底） | 递归筛 `/c/u/user/profile` 的入口数组，白名单：我的帖子 → 我的收藏 → 浏览历史 |
+| 去掉创作中心胶囊 | 同上 | 删键名含 `creator` / `creation` / `create_center` 的字段；视图层再按「创作中心」文案兜底隐藏 |
+| 我的帖子沿用我的收藏的镂空图标 | 同上 | JSON 抄外观字段（icon/img/pic/style/color，排除 jump/link/scheme/href）；视图层直接复制 UIImage |
+
+配置（`/var/mobile/Library/Preferences/com.ps.baidutbad.plist`）：
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `Enabled` | YES | 总开关 |
+| `FilterVideoThread` | YES | 过滤信息流视频帖（1.0.0 行为） |
+| `HideVideoTab` | YES | 去掉底栏「视频」Tab |
+| `SlimPersonal` | YES | 「我的」页只留三个入口 + 去创作中心胶囊 |
+| `DebugLog` | NO | 详细日志（含「我的」页视图树采样） |
+
 ## 配置
 
 不装设置面板，直接写 plist（面板改的也是它）：

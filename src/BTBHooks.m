@@ -107,5 +107,9 @@ __attribute__((constructor)) static void BTBInit(void) {
 
         /* NSURLConnection 走全局注册；NSURLSession 走上面的配置注入 */
         [NSURLProtocol registerClass:[BTBProtocol class]];
+
+        /* UI 侧：底栏去视频 Tab、我的页整形 */
+        BTBInstallTabHooks();
+        BTBInstallPersonalHooks();
     }
 }

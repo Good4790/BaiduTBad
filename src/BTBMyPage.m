@@ -918,6 +918,34 @@ static void BTBMySwipeRollback(void) {
     } completion:^(BOOL finished) { BTBMySwipeReset(); }];
 }
 
+/* 宿主全屏返回手势的状态观察：滑一半松手（Cancelled）时它会把导航栈留在中间态，
+ * 之后 pop 全部返回 nil —— 这就是当年"锁死"的真身。这里在**取消的同一时刻**解卡，
+ * 不等心跳，用户马上再滑一次就能走。 */
+- (void)hostPopChanged:(UIGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateCancelled &&
+        g.state != UIGestureRecognizerStateFailed &&
+        g.state != UIGestureRecognizerStateEnded) return;
+    UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
+    if (!n) return;
+    if (g.state == UIGestureRecognizerStateEnded) {
+        /* 走完了就啥也不用做；没走完（栈没变）才清 */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            BTBMyUnstickNavState(n, @"宿主手势结束");
+        });
+        return;
+    }
+    BTBLogAlways(@"[my] 右滑：宿主手势被取消（state=%ld），立刻解卡", (long)g.state);
+    BTBMyUnstickNavState(n, @"宿主手势取消");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BTBMyUnstickNavState(n, @"取消后复查");
+        if (n.viewControllers.count >= 2 && BTBMyBool(n, @"isPopping") && n.transitionCoordinator == nil) {
+            BTBLogAlways(@"[my] 右滑：取消后仍挂着转场状态，清标志");
+            BTBMySetBool(n, @"setIsPopping:", NO);
+            BTBMySetBool(n, @"setIsPopAnimating:", NO);
+        }
+    });
+}
+
 - (void)verifyBack:(id)unused {
     UINavigationController *n = self.pendingNav;
     if (!n) return;
@@ -1000,128 +1028,57 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     return NO;
 }
 - (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
+    /* 仅在宿主把自带全屏返回手势禁掉时才走这里（例如「我的」个人页容器）。
+     * 不做自绘位移：这条栈的下层页其实是 nav.view 的后代，任何"垫一层再位移"的画法都会黑底/翻错页。
+     * 这里只判定，然后让 UIKit 自己播 pop 转场 —— 下层页面、视差、触摸全部由系统保证正确。 */
     UIGestureRecognizerState st = g.state;
     if (st == UIGestureRecognizerStateBegan) {
         CGPoint t0 = [g translationInView:(g.view.window ?: g.view)];
         self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
         UINavigationController *bn = [self navOfGesture:g] ?: [self currentNav];
         BTBMyUnstickNavState(bn, @"手势开始");
-        BTBMyLogNav(bn, @"手势开始");
-        BOOL prep = (!self.verticalSession && bn && bn.viewControllers.count >= 2) ? BTBMySwipePrepare(bn) : NO;
-        BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f 竖向=%@ 跟手=%@）",
-                     NSStringFromClass([g class]), t0.x, t0.y,
-                     self.verticalSession ? @"是" : @"否", prep ? @"就绪" : @"无");
-        return;
-    }
-    if (st == UIGestureRecognizerStateChanged) {
-        if (self.verticalSession) return;
-        UINavigationController *cn = gAniReady ? gAniNav : ([self navOfGesture:g] ?: [self currentNav]);
-        if (!cn || cn.viewControllers.count < 2) return;
-        if (!gAniReady || gAniNav != cn) {
-            if (!BTBMySwipePrepare(cn)) return;
-            BTBLogAlways(@"[my] 右滑：跟手延迟就绪（%@）", NSStringFromClass([cn class]));
-        }
-        static int sTrack = 0;
-        sTrack++;
-        CGFloat ddx = [g translationInView:(g.view.window ?: g.view)].x;
-        BTBMySwipeApply(ddx);
-        if (sTrack % 8 == 1 || ddx > 200)
-            BTBLogAlways(@"[my] 右滑跟踪 dx=%.0f 贴上=%.0f 跟手层=%@",
-                         ddx, gAniTarget ? gAniTarget.transform.tx : -1,
-                         gAniTarget ? NSStringFromClass([gAniTarget class]) : @"-");
+        BTBLogAlways(@"[my] 右滑：手势开始（栈深=%lu 竖向=%@）",
+                     (unsigned long)(bn.viewControllers.count), self.verticalSession ? @"是" : @"否");
         return;
     }
     if (st == UIGestureRecognizerStateCancelled || st == UIGestureRecognizerStateFailed) {
-        BTBMySwipeRollback();
+        BTBMyUnstickNavState([self navOfGesture:g] ?: [self currentNav], @"自己手势取消");
         return;
     }
     if (st != UIGestureRecognizerStateEnded) return;
-    if (self.verticalSession) { BTBMySwipeRollback(); return; }
+    if (self.verticalSession) return;
     UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
-    if (!n || n.viewControllers.count < 2) { BTBMySwipeRollback(); return; }
+    if (!n || n.viewControllers.count < 2) return;
     CGPoint t = [g translationInView:(g.view.window ?: g.view)];
     CGPoint v = [g velocityInView:(g.view.window ?: g.view)];
     CGFloat w = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
     BOOL complete = (t.x > w * 0.33) || (v.x > 500.0 && t.x > 30.0);
-    BTBLogAlways(@"[my] 右滑：松手 dx=%.0f vx=%.0f 判=%@", t.x, v.x, complete ? @"通过" : @"回弹");
+    if (!complete) { BTBLogAlways(@"[my] 右滑：松手 dx=%.0f 判=回弹", t.x); return; }
 
-    static CFAbsoluteTime gLastPop = 0;
+    static CFAbsoluteTime gLast = 0;
     static __unsafe_unretained UINavigationController *gLastNav = nil;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (n == gLastNav && now - gLastPop < 0.25) {
-        BTBLogAlways(@"[my] 右滑：0.25s 内重复触发，忽略");
-        BTBMySwipeRollback();
-        return;
-    }
-    if (!complete) { BTBMySwipeRollback(); return; }
+    if (n == gLastNav && now - gLast < 0.25) return;
+    gLast = now; gLastNav = n;
 
-    gLastPop = now; gLastNav = n;
-    self.pendingDepth = (NSInteger)n.viewControllers.count;
-    self.pendingNav = n;
+    self.pendingNav = n; self.pendingDepth = (NSInteger)n.viewControllers.count;
     BTBMyUnstickNavState(n, @"pop 前");
-
-    UIViewController *top = n.topViewController;
-    BOOL hostBack = NO;
-    SEL backSel = NULL;
-    if ([top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
-        hostBack = YES; backSel = NSSelectorFromString(@"navigationViewDidClickBackButton:");
-    } else if ([top respondsToSelector:NSSelectorFromString(@"onBack")]) {
-        hostBack = YES; backSel = NSSelectorFromString(@"onBack");
-    }
-
-    /* 先自己滑出去（这就是动画），动画结束后再让宿主/系统完成 pop(NO) */
-    __unsafe_unretained id selfRef = self;
-    __unsafe_unretained UIView *tgt = gAniTarget ?: n.topViewController.view;
-    NSUInteger depthBefore = n.viewControllers.count;
-    /* 时长跟着手指速度走：剩下的距离 / 当前速度，避免"起步快、到中间突然变慢" */
-    CGFloat remain = w - t.x;
-    if (remain < 1) remain = 1;
-    CGFloat speed = fabs(v.x) > 700 ? fabs(v.x) : 900;
-    CGFloat dur = remain / speed;
-    if (dur < 0.10) dur = 0.10;
-    if (dur > 0.30) dur = 0.30;
-    BTBMySwipeCommit(n, dur, ^{
-        NSUInteger before = n.viewControllers.count;
-        /* 一律由自己做「非交互 pop」：宿主的返回会自己播一次转场动画，
-         * 那正是"又退一次"的来源，所以宿主返回只作为兜底，绝不先调。 */
-        if (n.viewControllers.count >= 2) {
-            @try {
-                id popped = [n popViewControllerAnimated:NO];
-                BTBLogAlways(@"[my] 右滑：非交互 pop 完成 %@（%lu → %lu dur=%.2f）",
-                             popped ? NSStringFromClass([popped class]) : @"nil",
-                             (unsigned long)before, (unsigned long)n.viewControllers.count, dur);
-            } @catch (NSException *e) {
-                BTBLogAlways(@"[my] 右滑：pop 异常 %@", e.reason);
-            }
+    BTBLogAlways(@"[my] 右滑：松手 dx=%.0f vx=%.0f 判=通过，走系统 pop", t.x, v.x);
+    @try {
+        id popped = [n popViewControllerAnimated:YES];
+        BTBLogAlways(@"[my] 右滑：pop(YES) 返回 %@（栈深=%lu）",
+                     popped ? NSStringFromClass([popped class]) : @"nil", (unsigned long)n.viewControllers.count);
+        if (!popped) {
+            BTBMySetBool(n, @"setIsPopping:", NO);
+            BTBMySetBool(n, @"setIsPopAnimating:", NO);
+            popped = [n popViewControllerAnimated:NO];
+            BTBLogAlways(@"[my] 右滑：清标志后 pop(NO) 返回 %@（栈深=%lu）",
+                         popped ? NSStringFromClass([popped class]) : @"nil", (unsigned long)n.viewControllers.count);
         }
-        /* pop 已落地，复位没人看得见；UINavigationTransitionView 会被下一页面复用，绝不能留位移 */
-        if (tgt) tgt.transform = CGAffineTransformIdentity;
-        top.view.transform = CGAffineTransformIdentity;
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            /* 宿主拦住了 pop（栈没动）才轮到它自己的返回，且必须把动画全关掉 */
-            if (n.viewControllers.count == before && n.viewControllers.count >= 2) {
-                if (hostBack) {
-                    BTBLogAlways(@"[my] 右滑：宿主拦住 pop → 兜底调 %@（%@）", NSStringFromSelector(backSel), NSStringFromClass(top.class));
-                    BOOL anims = [UIView areAnimationsEnabled];
-                    [UIView setAnimationsEnabled:NO];
-                    [CATransaction begin];
-                    [CATransaction setDisableActions:YES];
-                    [CATransaction setAnimationDuration:0];
-                    @try { ((void (*)(id, SEL, id))objc_msgSend)(top, backSel, nil); } @catch (NSException *e) { }
-                    [CATransaction commit];
-                    [UIView setAnimationsEnabled:anims];
-                }
-                if (n.viewControllers.count == before) {
-                    @try { [n popToRootViewControllerAnimated:NO]; } @catch (NSException *e) { }
-                    BTBLogAlways(@"[my] 右滑：仍卡住，压回根页（栈深=%lu）", (unsigned long)n.viewControllers.count);
-                }
-            } else {
-                BTBLogAlways(@"[my] 右滑：已完成返回（%lu → %lu）", (unsigned long)depthBefore, (unsigned long)n.viewControllers.count);
-            }
-            [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.6];
-        });
-    });
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 右滑：pop 异常 %@", e.reason);
+    }
+    [self performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.6];
 }
 @end
 
@@ -1185,6 +1142,11 @@ static void BTBInstallEdgeBackGlobal(UIWindow *window) {
  * 而且它重写过 popViewControllerAnimated:（我们直接调会返回 nil、栈不动）。
  * 所以：只要这摞栈自带全屏返回手势，就把我们自己的两个手势关掉、把宿主的手势恢复，交给宿主自己做。
  * 我们的手势只在宿主没这套实现时才上场。 */
+/* 宿主自己就有整套「全屏返回」交互式手势（fullscreenPopGestureRecognizer + handlePopGesture:），
+ * 它在**所有**二级页面都天然可用：下层页面、视差、触摸吞掉、多级返回全部是系统级正确实现。
+ * 1.8.6~1.9.5 我们把它关掉、自建手势 + 自绘位移，结果在「我的」这条栈上（栈底是 TBCTabBarController，
+ * 下层页其实是 nav.view 的后代）怎么画都错：底是黑的、松手后触摸漏给列表项、页面翻错。
+ * 所以正确取舍是：**宿主手势能用就用它**，我们的手势只在宿主自己禁掉时才接管。 */
 static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
     if (!nav) return NO;
     SEL sel = NSSelectorFromString(@"fullscreenPopGestureRecognizer");
@@ -1193,34 +1155,39 @@ static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
     @try { host = [nav performSelector:sel]; } @catch (NSException *e) { return NO; }
     if (![host isKindOfClass:[UIGestureRecognizer class]]) return NO;
 
-    /* 宿主自己会因为「这一页不支持滑动返回」把它的手势 enabled=0（实测 TBCRebornPersonalTabController 就是这样），
-     * 那种情况必须由我们上场，否则两边都没人管，右滑彻底没反应。 */
-    /* 关键取舍：宿主的全屏返回是**交互式转场**，手指滑一半松手被取消后，
-     * 它会把导航栈留在 isPopping=YES 之类的中间态 —— 之后 pop 全部返回 nil，
-     * 页面「能上下滑、退不出去」，只能杀进程（真机实测就是这样）。
-     * 所以把宿主这个手势关掉，改由我们的边缘手势 + 非交互 pop：
-     * 我们的手势只会「松手即整页滑走」，不会产生取消一半的中间态，从根上没有这个坑。 */
-    host.enabled = NO;
-    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = YES;
-    if (gBTBEdgePan2) gBTBEdgePan2.enabled = YES;
+    if (!host.enabled) host.enabled = YES;              /* 恢复宿主的系统级返回 */
     @try {
-        /* 只关不开：configPopGesture / resumePopGesture 会把它重新打开 */
-        if ([nav respondsToSelector:NSSelectorFromString(@"disablePopGesture")])
-            [nav performSelector:NSSelectorFromString(@"disablePopGesture")];
+        if ([nav respondsToSelector:NSSelectorFromString(@"resumePopGesture")])
+            [nav performSelector:NSSelectorFromString(@"resumePopGesture")];
+        if ([nav respondsToSelector:NSSelectorFromString(@"updateSlideBackState")])
+            [nav performSelector:NSSelectorFromString(@"updateSlideBackState")];
     } @catch (NSException *e) { }
-    host.enabled = NO;
-    static __unsafe_unretained UINavigationController *sLogged = nil;
-    if (sLogged != nav) {
-        sLogged = nav;
-        BTBLogAlways(@"[my] 右滑：关掉宿主交互式返回手势 %@（它滑一半取消会锁死导航栈），改由我们的边缘手势 + 非交互 pop",
-                     NSStringFromClass([host class]));
+
+    /* 挂一个状态观察：滑一半取消时立刻解卡（这是宿主手势唯一的坑） */
+    static char kBTBHostPopWatchKey;
+    id watch = objc_getAssociatedObject(nav, &kBTBHostPopWatchKey);
+    if (!watch) {
+        static BTBEdgeBackHandler *watcher = nil;
+        if (!watcher) watcher = [BTBEdgeBackHandler new];
+        [host addTarget:watcher action:@selector(hostPopChanged:)];
+        objc_setAssociatedObject(nav, &kBTBHostPopWatchKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        BTBLogAlways(@"[my] 右滑：接管宿主全屏返回手势 %@（enabled=%d），并挂取消解卡观察",
+                     NSStringFromClass([host class]), host.enabled);
     }
+    /* 宿主手势可用时，我们那条边缘手势让位，避免两个手势抢触摸 */
+    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = NO;
+    if (gBTBEdgePan2) gBTBEdgePan2.enabled = NO;
     return YES;
 }
 
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
-    BTBHandOverToHostGesture(nav);                  /* 仅在下面用到时校验可见性 */        /* 先关掉宿主那条交互式手势（不再早退） */
+    BOOL hostOk = BTBHandOverToHostGesture(nav);     /* 宿主能用就交还给宿主（系统级正确） */
+    if (hostOk) {
+        if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = NO;
+        if (gBTBEdgePan2) gBTBEdgePan2.enabled = NO;
+        return;
+    }
     if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
         UIView *old = gBTBEdgeGesture.view;
         if (old) {
@@ -1238,8 +1205,8 @@ static void BTBInstallEdgeBack(UINavigationController *nav) {
         if (!w) w = [UIApplication sharedApplication].keyWindow;
         if (w) BTBInstallEdgeBackGlobal(w);
     }
-    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = YES;
-    if (gBTBEdgePan2) gBTBEdgePan2.enabled = YES;
+    if (gBTBEdgeGesture) { gBTBEdgeGesture.enabled = YES; gBTBEdgeGesture.cancelsTouchesInView = YES; }
+    if (gBTBEdgePan2) { gBTBEdgePan2.enabled = YES; gBTBEdgePan2.cancelsTouchesInView = YES; }
     UIGestureRecognizer *sys = nav.interactivePopGestureRecognizer;
     if (sys && sys.enabled) {
         sys.enabled = NO;
@@ -2327,6 +2294,19 @@ static void BTBMyDumpTree(UIView *root, NSString *tag, int maxNodes) {
     if (!n && [top isKindOfClass:[UINavigationController class]]) n = (UINavigationController *)top;
     if (!n || n.viewControllers.count < 2) return;
     BTBMyUnstickNavState(n, @"心跳");
+    /* 宿主有可能自己把全屏返回手势又关掉（checkIfTopControllerSupportSlideBack），
+     * 只要栈里还有上一页就把它按回去，保证任何层级的页面都能右滑返回 */
+    if (n && n.viewControllers.count >= 2) {
+        SEL sel = NSSelectorFromString(@"fullscreenPopGestureRecognizer");
+        if ([n respondsToSelector:sel]) {
+            UIGestureRecognizer *hg = nil;
+            @try { hg = [n performSelector:sel]; } @catch (NSException *e) { }
+            if ([hg isKindOfClass:[UIGestureRecognizer class]] && !hg.enabled) {
+                hg.enabled = YES;
+                BTBLogAlways(@"[my] 右滑：宿主又关掉了返回手势，心跳重新打开（栈深=%lu）", (unsigned long)n.viewControllers.count);
+            }
+        }
+    }
     if (!gAniReady && n.view && fabs(n.view.transform.tx) > 0.5) {
         BTBLogAlways(@"[my] 右滑：心跳发现位移残留 %.0f（非手势期），强制复位", n.view.transform.tx);
         n.view.transform = CGAffineTransformIdentity;

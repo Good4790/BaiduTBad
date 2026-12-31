@@ -1156,6 +1156,27 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
 
+## 1.9.6（2026-01-01）
+
+**根因（决定性一步）**：1.9.5 日志证明「我的」这条栈的形状和我们原来的假设完全相反——
+`[nav] 手势开始：TBCNavigationController 栈=[TBCTabBarController, TBCPersonAttentionViewController]`
+`跟手层=UILayoutContainerView(375x812) 下层=TBCTabBarController 快照=是`
+也就是说**栈底就是 `TBCTabBarController`，所谓"下层页"其实是 `nav.view` 自己的后代**。
+自绘方案（把下层页垫到 `nav.view` 外面、再位移 `nav.view`）在这种栈上必然出错：
+下层是祖先容器 → 垫进去就是黑底；位移过程中 nav 的触摸层被搬走 → 松手后触摸漏给列表项 → 「弹进帖子/选项再逐级返回」；跨级覆盖也只能覆盖到我们挂过手势的那一个 nav → 进吧/吧内帖子没有返回。
+
+**改法**：不再自绘。宿主 `TBCNavigationController` 本来就有一整套系统级全屏返回
+（`fullscreenPopGestureRecognizer` + `handlePopGesture:` + `resumePopGesture`/`updateSlideBackState`），
+下层页面、视差、触摸吞噬、多级返回全部由 UIKit 保证正确。1.8.6 起我们把它关掉换成自己那条，等于把关掉的东西重新实现一遍还实现错了。
+
+- `BTBHandOverToHostGesture`：改为**恢复** 宿主手势 `enabled=YES`，调用 `resumePopGesture`/`updateSlideBackState`；宿主可用时我们那条边缘手势让位（`enabled=NO`），两边不再抢触摸。
+- 新增宿主手势状态观察 `hostPopChanged:`：`Cancelled/Failed` 时**同一时刻**解卡（并 0.12s 复查、清 `isPopping`/`isPopAnimating`）——这是宿主手势唯一的坑，也是当年「滑一半锁死」的真身。
+- `handleEdgePan:` 只做判定，通过后走 **`popViewControllerAnimated:YES`**（系统转场），下层内容天然正确；返回 nil 就清标志再 `pop(NO)`。彻底删除自绘位移的调用（代码保留但不再进入）。
+- 我们的手势补 `cancelsTouchesInView = YES`：起手位置落在帖子/选项上时不再把点击漏给列表。
+- 心跳里加兜底：栈深 ≥2 而宿主又把返回手势关了，就重新 `enabled=YES` —— 覆盖「进吧→关注的吧→吧内帖子」这类三级以上页面。
+
+**覆盖**：宿主手势本来就装在每一个 `TBCNavigationController` 上，恢复它之后全 App 所有层级的二级/三级页都有右滑返回，不再依赖我们逐个 nav 挂。
+
 ## 1.9.5（回滚 push 钩子，修首页白屏）
 - 1.9.4 出包后首页白屏。真机日志里窗口出现**两层 `UITransitionView`**，其中一层只有空的 `UIDropShadowView`（没有 `UILayoutContainerView`），说明多出一个内容为空的模态/转场容器把首页盖住了；同时日志显示 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController -pushViewController:animated:` 两个钩子都装成功。
 - 根因：两次 `BTBSwizzleImp` 都作用在同一条选择子上。第二次（子类 `TBCNavigationController`）取到的"原方法"其实是第一次交换后的**我们自己的 IMP**，交换完成后 `btb_edge_pushViewController:animated:` 指向自己 → push 递归/导航栈被搞坏，多出空容器。

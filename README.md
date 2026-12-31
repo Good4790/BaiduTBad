@@ -199,3 +199,10 @@ tests/pb_test.c    protobuf 规则自测（合成报文）
   入口不是「行」，是按 items 生成的按钮。
 - 日志：`<贴吧容器>/tmp/BaiduTBad.log`。关键行 `[tab] 结构 …`、`[tab] 视觉层移除底栏项`、
   `[personal] items 重写 …`、`[personal] 网格 …`、`[personal] 隐藏创作中心胶囊 …`。
+
+### 1.9.6：右滑返回改为交还宿主系统手势（黑底/触摸泄漏/层级缺失的根因）
+1.9.5 真机日志：`栈=[TBCTabBarController, TBCPersonAttentionViewController]`、`下层=TBCTabBarController` ——
+「我的」这条栈的栈底就是 tab 容器，所谓"下层页"是 `nav.view` 的后代，自绘"垫一层再位移"在这种形状上必错（黑底、触摸漏给列表、只覆盖挂过手势的 nav）。
+1.9.6 恢复宿主 `fullscreenPopGestureRecognizer`（系统级正确：下层页/视差/触摸吞噬/多级返回），我们只补两件事：
+① 宿主手势 `Cancelled` 时**同步**解卡（滑一半锁死的真身）；② 心跳兜底重开宿主手势，覆盖进吧→吧→帖子等深层页面。
+不再自绘位移（`popViewControllerAnimated:YES` 走系统转场）。

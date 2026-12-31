@@ -1,0 +1,120 @@
+# BaiduTBad
+
+百度贴吧去广告越狱插件（RootHide / ElleKit），把 Loon 插件 [`Tieba_remove_ads.lpx`](https://kelee.one/Tool/Loon/Lpx/Tieba_remove_ads.lpx)（作者 可莉🅥 / app2smile）的 MITM 改写规则，改写成 App 进程内的网络层改写。
+
+- 包名：`BaiduTBad_<版本>_RootHide.deb`，当前 `BaiduTBad_1.0.0_RootHide.deb`
+- 架构：`iphoneos-arm64e`，装到 `<jbroot>/Library/MobileSubstrate/DynamicLibraries/`（包内路径 `var/jb/...`）
+- 注入目标：只注入 `com.baidu.tieba`（Filter.Bundles 白名单）
+- 运行时日志：`/var/mobile/Library/Logs/BaiduTBad.log`
+
+## 为什么不是直接搬 Loon 规则
+
+Loon 的 `.lpx` 依赖 MITM：解密 HTTPS、在代理侧改响应。越狱插件没有代理，所以在 App 进程里做同一件事——
+把 `BTBProtocol`（`NSURLProtocol` 子类）塞进每个 `NSURLSessionConfiguration.protocolClasses`，
+命中规则表的 URL 由插件自己发一次请求，拿到响应体后按规则改写，再回给 App。
+`NSURLConnection` 走 `+[NSURLProtocol registerClass:]` 全局注册。
+
+规则只有两类操作：
+
+| 类型 | 做法 |
+| --- | --- |
+| JSON 接口 | `NSJSONSerialization` 解析 → 删键 / 改值 / 过滤数组 → 回写 |
+| protobuf 接口 | 按线格式「定点删字段 / 按条件删 repeated 条目」→ 直接改写原始字节 |
+
+protobuf 没有做 decode→encode 全量重写：字段号、未知字段、字段顺序全部原样保留，
+只把要删的字段从父消息里摘掉（protobuf 语义上等价于脚本里的 `= null` / `= []`）。
+
+## 规则对照（Loon `[Rewrite]`/`[Script]` → 本插件）
+
+| Loon 规则 | 本插件 | 实现 |
+| --- | --- | --- |
+| `tiebac.baidu.com/c/s/sync` 删 41 个配置键 + `wl_config` 7 个子键 + 8 个数值置 0/999999999 | `BTBRuleSyncConfig` | JSON |
+| 同上 `.index_tab_info` 只留「推荐」、`top_level_navi` 只留 推荐/侧边栏/关注 | 同上 | JSON |
+| `tiebac.baidu.com/c/u/user/profile` 删 11 键 + `user.consume_info`、`user.shake_ad_switch.is_show=0`、`custom_grid`/`zone_info` 过滤 | `BTBRuleProfile` | JSON |
+| `tieba.baidu.com/c/f/forum/forumGuide` 删 `hot_search` | `BTBRuleForumGuide` | JSON |
+| `c/f/frs/frsBottom` 删 `card_activity` | `BTBRuleFrsBottom` | JSON |
+| `tiebac.baidu.com/c/f/sidebar/home` 删 game_center/tools/task_list/vip_banner | `BTBRuleSidebarHome` | JSON |
+| `getInterestClassList`、`search/discover`、`getForumAlbum`、`hotforum` → `reject_dict(200)` | `BTBRuleBlockJSON` | 本地直接回 `{}` |
+| `tieba.baidu.com/mo/q/search/startPage` → mock JSON | `BTBRuleMockStartPage` | 本地回 `{"no":0,"error":"success"}` |
+| `[Rule] DOMAIN/IP-CIDR 180.76.76.200 REJECT` | `BTBRuleBlockHost` | 空 200 |
+| `frs/page`（FrsPageResIdl） | `BTBRuleProtoFrsPage` | protobuf |
+| `ad/getFeedAd`（GetFeedAdResIdl） | `BTBRuleProtoGetFeedAd` | protobuf |
+| `b/ad/adBid`（AdBidResIdl） | `BTBRuleProtoAdBid` | protobuf |
+| `pb/page cmd=302001`（PbPageResIdl） | `BTBRuleProtoPbPageOld` | protobuf |
+| `pb/page cmd=309751`（PbListResIdl） | `BTBRuleProtoPbPageList` | protobuf |
+| `excellent/personalized`（PersonalizedResIdl） | `BTBRuleProtoPersonalized` | protobuf |
+| `frs/threadlist`（ThreadListResIdl） | `BTBRuleProtoThreadList` | protobuf |
+| `frs/generalTabList`（GeneralTabListResIdl） | `BTBRuleProtoGeneralTab` | protobuf |
+
+protobuf 具体删什么（字段号取自 `tieba-proto.js` 的 schema）：
+
+- `FrsPage`：`data.forum.bannerList.app[].goods_info(30)`、`data.threadList[]` 里带 `ala_info(113)`（直播帖）与 `video_info(79)`（视频帖，受开关控制）的条目、`data.live_fuse_forum(116)` 整条、`data.activityhead(23)`（当其 `is_ad(13)!=0`）、`data.pageData.feedList[]` 里 `feed.businessInfo` 含 `is_live_card=1` 的条目
+- `GetFeedAd`：`data.recom/frs/pbBanner/pbComment` 四个 App 列表内的 `goods_info`
+- `AdBid`：`data.bannerList.app[].goods_info`、`data.bannerList.pbBannerAd` 整条
+- `PbPage`：`bannerList.app[].goods_info`、`pbBannerAd.goods_info` 与 `.live_ad(38)`、`recom_ala_info(55)`、`postList[].outer_item(54)/novel_recom_card(67)`
+- `PbList`：`data.firstFloor.novel_recom_card`
+- `Personalized`：`bannerList.app[].goods_info`、`threadList[]` 的直播帖/视频帖、`live_answer(17)`
+- `ThreadList` / `GeneralTabList`：`bannerList.app[].goods_info` / `app_list[].goods_info`
+
+## 配置
+
+不装设置面板，直接写 plist（面板改的也是它）：
+
+```sh
+# /var/mobile/Library/Preferences/com.ps.baidutbad.plist
+# Enabled           总开关，默认 true
+# FilterVideoThread 是否拦截推荐页视频帖，默认 true（与 .lpx 的 Argument 默认值一致）
+# DebugLog          详细日志，默认 false（关着也会记录每进程前 24 条事件）
+```
+
+## 安装与验证
+
+```sh
+dpkg -i BaiduTBad_1.0.0_RootHide.deb   # 或 Sileo/Filza 安装
+# 安装后注销（respring），再冷启动贴吧
+```
+
+验证：打开贴吧刷十几秒，看日志
+
+```sh
+cat /var/mobile/Library/Logs/BaiduTBad.log
+```
+
+- 出现 `BaiduTBad 1.0.0 载入 pid=...` → 注入成功
+- 出现 `[net] GET rule=1 ...` / `[json] rule=1 12KB -> 8KB` / `[proto] rule=8 24KB -> 22KB` → 真的拦到并改写了
+- 只有载入行、没有任何 `[net]` → 贴吧这批接口没走 `NSURLSession`/`NSURLConnection`，需要换拦截层（见下）
+
+## 已知边界
+
+1. 只在 `NSURLSession` / `NSURLConnection` 这一层拦截。若贴吧某些接口走自研 socket 或 CFNetwork 底层流，不会被改写（日志能看出是哪种情况）。
+2. 内部会话刻意不带 `BTBProtocol`，并给请求打 `com.ps.baidutbad.handled` 标记，双重防自我递归。
+3. protobuf 改写前有消息类型自检（`looks_like`），类型对不上就原样放行，不改坏别的接口。
+4. 响应头里 `Content-Length` / `Content-Encoding` / `Transfer-Encoding` 会被重算（App 内拿到的已是解压后的体）。
+
+## 构建
+
+```sh
+./build.sh            # 出 dist/Library/MobileSubstrate/DynamicLibraries/BaiduTBad.dylib
+python3 package_deb.py # 出 dist/BaiduTBad_<版本>_RootHide.deb
+```
+
+工具链：`~/theos`（Linux 版 clang/ld64/ldid2）+ `iPhoneOS16.5.sdk`。arm64e 三段补丁按既往流程：
+`fix_abi.py`（cpusubtype→ABI v1，逐对象）→ `patch_cfstring_auth.py`（cfstring isa 改 auth bind）→
+`patch_objc_isa_auth.py`（`__objc_data` 的 isa/superclass 改 auth），最后 `ldid2 -S`。
+
+protobuf 规则可离线自测（不依赖设备）：
+
+```sh
+cd tests && gcc -I../src pb_test.c ../src/pb.c ../src/btb_proto.c -o pb_test && ./pb_test
+```
+
+## 代码结构
+
+```
+src/pb.[ch]        protobuf 线格式解析 / 删字段 / repeated 过滤（纯 C）
+src/btb_proto.[ch] 7 个接口的改写规则（纯 C，可单测）
+src/BTBRewrite.m   规则匹配、JSON 改写、protobuf 分发、日志与配置
+src/BTBProtocol.m  NSURLProtocol 子类 + 内部会话 delegate
+src/BTBHooks.m     NSURLSession 钩子注入 protocolClasses、构造入口
+tests/pb_test.c    protobuf 规则自测（合成报文）
+```

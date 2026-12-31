@@ -1,0 +1,416 @@
+#import "BTBCommon.h"
+
+@interface BTBRewriteMarker : NSObject
+@end
+@implementation BTBRewriteMarker
+@end
+
+BOOL BTBEnabled = YES;
+BOOL BTBFilterVideoThread = YES;
+BOOL BTBDebugLog = NO;
+
+static NSString *const kBTBPrefsPath =
+    @"/var/mobile/Library/Preferences/com.ps.baidutbad.plist";
+static NSString *const kBTBLogPath =
+    @"/var/mobile/Library/Logs/BaiduTBad.log";
+static const unsigned long long kBTBLogMaxSize = 256 * 1024;
+
+/* ---------------- 配置 ---------------- */
+
+void BTBLoadConfig(void) {
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kBTBPrefsPath];
+    if (![prefs isKindOfClass:[NSDictionary class]]) return;
+    if (prefs[@"Enabled"]) BTBEnabled = [prefs[@"Enabled"] boolValue];
+    if (prefs[@"FilterVideoThread"]) BTBFilterVideoThread = [prefs[@"FilterVideoThread"] boolValue];
+    if (prefs[@"DebugLog"]) BTBDebugLog = [prefs[@"DebugLog"] boolValue];
+}
+
+/* ---------------- 日志 ---------------- */
+
+static void BTBWriteLog(NSString *line) {
+    @synchronized (kBTBLogPath) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dir = [kBTBLogPath stringByDeletingLastPathComponent];
+        if (![fm fileExistsAtPath:dir]) {
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        }
+        NSDictionary *attrs = [fm attributesOfItemAtPath:kBTBLogPath error:NULL];
+        if (attrs && [attrs fileSize] > kBTBLogMaxSize) {
+            [fm removeItemAtPath:kBTBLogPath error:NULL];
+        }
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"MM-dd HH:mm:ss.SSS";
+        NSString *full = [NSString stringWithFormat:@"%@ %@\n",
+                          [df stringFromDate:[NSDate date]], line];
+        NSData *d = [full dataUsingEncoding:NSUTF8StringEncoding];
+        if (![fm fileExistsAtPath:kBTBLogPath]) {
+            [d writeToFile:kBTBLogPath atomically:NO];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kBTBLogPath];
+            @try {
+                [fh seekToEndOfFile];
+                [fh writeData:d];
+                [fh closeFile];
+            } @catch (NSException *e) {
+                [fh closeFile];
+            }
+        }
+    }
+}
+
+void BTBLog(NSString *fmt, ...) {
+    if (!BTBDebugLog) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    BTBWriteLog(s);
+}
+
+static int gBTBLogBudget = 24;
+
+void BTBLogEvent(NSString *fmt, ...) {
+    BOOL write = BTBDebugLog;
+    if (!write) {
+        @synchronized ([BTBRewriteMarker class]) {
+            if (gBTBLogBudget > 0) { gBTBLogBudget--; write = YES; }
+        }
+    }
+    if (!write) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    BTBWriteLog(s);
+}
+
+void BTBLogAlways(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    BTBWriteLog(s);
+}
+
+/* ---------------- 规则匹配 ---------------- */
+
+static BOOL BTBHostMatches(NSString *host, NSString *suffix) {
+    if (!host || !suffix) return NO;
+    host = host.lowercaseString;
+    if ([host isEqualToString:suffix]) return YES;
+    return [host hasSuffix:[@"." stringByAppendingString:suffix]];
+}
+
+BTBRule BTBRuleForURL(NSURL *url) {
+    if (!url) return BTBRuleNone;
+    NSString *host = url.host;
+    NSString *path = url.path ?: @"";
+    NSString *query = url.query ?: @"";
+    NSString *full = url.absoluteString ?: @"";
+
+    if ([host isEqualToString:@"180.76.76.200"]) return BTBRuleBlockHost;
+
+    BOOL tieba = BTBHostMatches(host, @"tieba.baidu.com");
+    if (!tieba) return BTBRuleNone;
+
+    /* —— 直接拦掉的接口 —— */
+    if ([path hasSuffix:@"/c/f/forum/getInterestClassList"]) return BTBRuleBlockJSON;
+    if ([path hasSuffix:@"/c/f/search/discover"]) return BTBRuleBlockJSON;
+    if ([path hasSuffix:@"/c/f/forum/getForumAlbum"]) return BTBRuleBlockJSON;
+    if ([path hasSuffix:@"/c/f/forum/hotforum"]) return BTBRuleBlockJSON;
+    if ([path hasSuffix:@"/mo/q/search/startPage"]) return BTBRuleMockStartPage;
+
+    /* —— protobuf 接口 —— */
+    if ([path hasSuffix:@"/c/f/frs/page"]) return BTBRuleProtoFrsPage;
+    if ([path hasSuffix:@"/c/f/ad/getFeedAd"]) return BTBRuleProtoGetFeedAd;
+    if ([path hasSuffix:@"/c/b/ad/adBid"]) return BTBRuleProtoAdBid;
+    if ([path hasSuffix:@"/c/f/excellent/personalized"]) return BTBRuleProtoPersonalized;
+    if ([path hasSuffix:@"/c/f/frs/threadlist"]) return BTBRuleProtoThreadList;
+    if ([path hasSuffix:@"/c/f/frs/generalTabList"]) return BTBRuleProtoGeneralTab;
+    if ([path hasSuffix:@"/c/f/pb/page"]) {
+        if ([query rangeOfString:@"302001"].location != NSNotFound) return BTBRuleProtoPbPageOld;
+        if ([query rangeOfString:@"309751"].location != NSNotFound) return BTBRuleProtoPbPageList;
+        if ([full rangeOfString:@"302001"].location != NSNotFound) return BTBRuleProtoPbPageOld;
+        if ([full rangeOfString:@"309751"].location != NSNotFound) return BTBRuleProtoPbPageList;
+        return BTBRuleNone;   /* 其它 cmd 不处理，同脚本 */
+    }
+
+    /* —— JSON 接口 —— */
+    if ([path hasSuffix:@"/c/s/sync"]) return BTBRuleSyncConfig;
+    if ([path hasSuffix:@"/c/u/user/profile"]) return BTBRuleProfile;
+    if ([path hasSuffix:@"/c/f/forum/forumGuide"]) return BTBRuleForumGuide;
+    if ([path hasSuffix:@"/c/f/frs/frsBottom"]) return BTBRuleFrsBottom;
+    if ([path hasSuffix:@"/c/f/sidebar/home"]) return BTBRuleSidebarHome;
+
+    return BTBRuleNone;
+}
+
+NSData *BTBCannedBodyForRule(BTBRule rule) {
+    switch (rule) {
+        case BTBRuleBlockJSON:
+            return [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+        case BTBRuleMockStartPage:
+            return [@"{\"no\":0,\"error\":\"success\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        case BTBRuleBlockHost:
+            return [NSData data];
+        default:
+            return nil;
+    }
+}
+
+/* ---------------- JSON 工具 ---------------- */
+
+static NSMutableDictionary *BTBJSONDecodeDict(NSData *data) {
+    if (data.length == 0) return nil;
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data
+                                            options:NSJSONReadingMutableContainers
+                                              error:&err];
+    if ([obj isKindOfClass:[NSMutableDictionary class]]) return obj;
+    if ([obj isKindOfClass:[NSDictionary class]]) return [obj mutableCopy];
+    return nil;
+}
+
+static NSData *BTBJSONEncode(id obj) {
+    if (!obj) return nil;
+    return [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+}
+
+static void BTBDelKeys(NSMutableDictionary *dict, NSArray<NSString *> *keys) {
+    for (NSString *k in keys) [dict removeObjectForKey:k];
+}
+
+/* 逐级下钻取 dict；allowCreate=YES 时缺哪级补哪级 */
+static NSMutableDictionary *BTBDictAt(NSMutableDictionary *root, NSString *dotted, BOOL allowCreate) {
+    if (dotted.length == 0) return root;
+    NSArray *parts = [dotted componentsSeparatedByString:@"."];
+    NSMutableDictionary *cur = root;
+    for (NSString *p in parts) {
+        id v = cur[p];
+        if (![v isKindOfClass:[NSMutableDictionary class]]) {
+            if (!allowCreate) return nil;
+            if (v != nil) return nil;      /* 类型不符，不要硬改 */
+            NSMutableDictionary *nd = [NSMutableDictionary dictionary];
+            cur[p] = nd;
+            v = nd;
+        }
+        cur = v;
+    }
+    return cur;
+}
+
+/* ---------------- sync 配置 ---------------- */
+
+static NSArray<NSString *> *BTBSyncDeleteTopKeys(void) {
+    return @[@"activity_switch", @"video_report_config", @"advertisement_config", @"next_start",
+             @"push_strategy_new", @"live_activity_guide", @"h5_pop_ups", @"duxiaoman_url",
+             @"is_need_remind_live_rooms", @"floating_icon", @"ad_stlog_switch",
+             @"first_time_motivate", @"windowStrategyList", @"ad_adsense", @"ad_config",
+             @"videoup_guide_pop", @"ad_origin_config_switch", @"needNewUserLead",
+             @"h5_pop_ups_config", @"alaTabColor", @"search_guide", @"ad_sdk_priority",
+             @"low_version_pop_config", @"ad_num_competition_frs", @"live_new_user_guide_day",
+             @"screen_fill_data_result", @"yy_live_tab", @"ad_num_competition_personalize",
+             @"complete_apk_url", @"user_activity", @"homepage_guide", @"bottom_bubble_config",
+             @"home_screen_ad", @"afSearch_tab", @"recent_client_info", @"video_activity",
+             @"namoaixud_url", @"yy_live_config", @"user_growth_task_list",
+             @"cloud_control_data_info", @"scheme_whitelist"];
+}
+
+static NSArray<NSString *> *BTBSyncDeleteNestedKeys(void) {
+    return @[@"pb_banner_funad_cache_strategy", @"pb_comment_asyncafd_cache_strategy",
+             @"download_edge_float", @"download_pause_retain_dialog_conf",
+             @"download_mobile_dialog_conf", @"download_fake_progress_config_a",
+             @"download_fake_progress_config_b"];
+}
+
+static NSMutableDictionary *BTBRewriteSync(NSMutableDictionary *root) {
+    BTBDelKeys(root, BTBSyncDeleteTopKeys());
+    NSMutableDictionary *wl = BTBDictAt(root, @"wl_config", NO);
+    if (wl) {
+        BTBDelKeys(wl, BTBSyncDeleteNestedKeys());
+        wl[@"home_ad_num"] = @0;
+        wl[@"frs_ad_num"] = @0;
+        wl[@"pb_comment_ad_num"] = @0;
+        wl[@"index_bear_density"] = @0;
+        wl[@"frs_bear_density"] = @0;
+        wl[@"index_bear_first_floor_max"] = @999999999;
+        wl[@"index_bear_first_floor_min"] = @999999999;
+    }
+    /* 只留「推荐」标签 */
+    id tabs = root[@"index_tab_info"];
+    if ([tabs isKindOfClass:[NSMutableArray class]]) {
+        NSMutableArray *keep = [NSMutableArray array];
+        for (id t in tabs) {
+            if ([t isKindOfClass:[NSDictionary class]] &&
+                [[t objectForKey:@"tab_name"] isEqual:@"推荐"]) {
+                [keep addObject:t];
+            }
+        }
+        root[@"index_tab_info"] = keep;
+    }
+    /* 顶栏只留 推荐/侧边栏/关注 */
+    id navi = root[@"top_level_navi"];
+    if ([navi isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *nd = [NSMutableDictionary dictionary];
+        for (NSString *k in @[@"推荐", @"侧边栏", @"关注"]) {
+            if (navi[k]) nd[k] = navi[k];
+        }
+        root[@"top_level_navi"] = nd;
+    }
+    return root;
+}
+
+/* ---------------- profile 我的页面 ---------------- */
+
+static NSArray<NSString *> *BTBProfileDeleteKeys(void) {
+    return @[@"url_map", @"user_agent_info", @"bubble_info", @"duxiaoman_entry", @"uc_card",
+             @"finance_tab", @"vip_banner", @"ala_live_info", @"recom_naws_list",
+             @"duxiaoman", @"namoaixud_entry"];
+}
+
+static NSMutableDictionary *BTBRewriteProfile(NSMutableDictionary *root) {
+    BTBDelKeys(root, BTBProfileDeleteKeys());
+
+    NSMutableDictionary *user = BTBDictAt(root, @"user", NO);
+    if (user) [user removeObjectForKey:@"consume_info"];
+
+    NSMutableDictionary *shake = BTBDictAt(root, @"user.shake_ad_switch", NO);
+    if (shake) shake[@"is_show"] = @0;
+
+    id grid = root[@"custom_grid"];
+    if ([grid isKindOfClass:[NSMutableArray class]]) {
+        NSSet *titles = [NSSet setWithArray:@[@"游戏大厅", @"预约管理", @"领话费", @"短故事"]];
+        NSMutableArray *keep = [NSMutableArray array];
+        for (id item in grid) {
+            id title = [item isKindOfClass:[NSDictionary class]] ? item[@"title"] : nil;
+            if ([title isKindOfClass:[NSString class]] && [titles containsObject:title]) continue;
+            [keep addObject:item];
+        }
+        root[@"custom_grid"] = keep;
+    }
+
+    id zones = root[@"zone_info"];
+    if ([zones isKindOfClass:[NSMutableArray class]]) {
+        NSSet *badTypes = [NSSet setWithArray:@[@"commerce", @"banner", @"game"]];
+        NSMutableArray *keepZones = [NSMutableArray array];
+        for (id zone in zones) {
+            if (![zone isKindOfClass:[NSDictionary class]]) { [keepZones addObject:zone]; continue; }
+            id cf = zone[@"common_func"];
+            if ([cf isKindOfClass:[NSMutableDictionary class]]) {
+                id list = cf[@"common_func_noraml"];
+                if ([list isKindOfClass:[NSMutableArray class]]) {
+                    NSMutableArray *nl = [NSMutableArray array];
+                    for (id f in list) {
+                        id name = [f isKindOfClass:[NSDictionary class]] ? f[@"name"] : nil;
+                        if ([name isEqual:@"创建智能体"]) continue;
+                        [nl addObject:f];
+                    }
+                    cf[@"common_func_noraml"] = nl;
+                }
+            }
+            id type = zone[@"type"];
+            if ([type isKindOfClass:[NSString class]] && [badTypes containsObject:type]) continue;
+            [keepZones addObject:zone];
+        }
+        root[@"zone_info"] = keepZones;
+    }
+    return root;
+}
+
+/* ---------------- 其它小接口 ---------------- */
+
+static NSMutableDictionary *BTBRewriteForumGuide(NSMutableDictionary *root) {
+    [root removeObjectForKey:@"hot_search"];
+    return root;
+}
+
+static NSMutableDictionary *BTBRewriteFrsBottom(NSMutableDictionary *root) {
+    [root removeObjectForKey:@"card_activity"];
+    return root;
+}
+
+static NSMutableDictionary *BTBRewriteSidebar(NSMutableDictionary *root) {
+    BTBDelKeys(root, @[@"game_center", @"tools", @"task_list", @"vip_banner"]);
+    return root;
+}
+
+/* ---------------- 统一入口 ---------------- */
+
+static NSData *BTBRewriteJSON(BTBRule rule, NSData *body) {
+    NSMutableDictionary *root = BTBJSONDecodeDict(body);
+    if (!root) return nil;
+
+    switch (rule) {
+        case BTBRuleSyncConfig:  root = BTBRewriteSync(root);      break;
+        case BTBRuleProfile:     root = BTBRewriteProfile(root);   break;
+        case BTBRuleForumGuide:  root = BTBRewriteForumGuide(root);break;
+        case BTBRuleFrsBottom:   root = BTBRewriteFrsBottom(root); break;
+        case BTBRuleSidebarHome: root = BTBRewriteSidebar(root);   break;
+        default: return nil;
+    }
+    return BTBJSONEncode(root);
+}
+
+static BOOL BTBProtoKindForRule(BTBRule rule, btb_proto_kind *out) {
+    switch (rule) {
+        case BTBRuleProtoFrsPage:      *out = BTB_PROTO_FRS_PAGE;      return YES;
+        case BTBRuleProtoGetFeedAd:    *out = BTB_PROTO_GET_FEED_AD;   return YES;
+        case BTBRuleProtoAdBid:        *out = BTB_PROTO_AD_BID;        return YES;
+        case BTBRuleProtoPbPageOld:    *out = BTB_PROTO_PB_PAGE_OLD;   return YES;
+        case BTBRuleProtoPbPageList:   *out = BTB_PROTO_PB_PAGE_LIST;  return YES;
+        case BTBRuleProtoPersonalized: *out = BTB_PROTO_PERSONALIZED;  return YES;
+        case BTBRuleProtoThreadList:   *out = BTB_PROTO_THREAD_LIST;   return YES;
+        case BTBRuleProtoGeneralTab:   *out = BTB_PROTO_GENERAL_TAB;   return YES;
+        default: return NO;
+    }
+}
+
+static NSData *BTBRewriteProto(BTBRule rule, NSData *body) {
+    btb_proto_kind kind;
+    if (!BTBProtoKindForRule(rule, &kind)) return nil;
+
+    btb_opts opts;
+    opts.filter_video_thread = BTBFilterVideoThread ? 1 : 0;
+
+    pb_buf out;
+    pb_buf_init(&out);
+    int rc = btb_proto_rewrite(kind, body.bytes, body.length, &opts, &out);
+    if (rc != 0) {
+        pb_buf_free(&out);
+        BTBLogEvent(@"[proto] %ld 类型不符，原样放行 %luB", (long)rule,
+               (unsigned long)body.length);
+        return nil;
+    }
+    NSData *result = [NSData dataWithBytes:out.p length:out.len];
+    pb_buf_free(&out);
+    BTBLogEvent(@"[proto] rule=%ld %luB -> %luB", (long)rule,
+           (unsigned long)body.length, (unsigned long)result.length);
+    return result;
+}
+
+NSData *BTBRewriteBodyForRule(BTBRule rule, NSData *body, NSURL *url) {
+    if (rule == BTBRuleNone || body.length == 0) return nil;
+    switch (rule) {
+        case BTBRuleSyncConfig:
+        case BTBRuleProfile:
+        case BTBRuleForumGuide:
+        case BTBRuleFrsBottom:
+        case BTBRuleSidebarHome: {
+            NSData *r = BTBRewriteJSON(rule, body);
+            if (r) BTBLogEvent(@"[json] rule=%ld %luB -> %luB  %@", (long)rule,
+                          (unsigned long)body.length, (unsigned long)r.length, url.path);
+            return r;
+        }
+        case BTBRuleProtoFrsPage:
+        case BTBRuleProtoGetFeedAd:
+        case BTBRuleProtoAdBid:
+        case BTBRuleProtoPbPageOld:
+        case BTBRuleProtoPbPageList:
+        case BTBRuleProtoPersonalized:
+        case BTBRuleProtoThreadList:
+        case BTBRuleProtoGeneralTab:
+            return BTBRewriteProto(rule, body);
+        default:
+            return nil;
+    }
+}

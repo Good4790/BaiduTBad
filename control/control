@@ -1,0 +1,11 @@
+Package: com.ps.baidutbad
+Name: BaiduTBad
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Section: Tweaks
+Depends: mobilesubstrate
+Maintainer: 飘散的烟
+Author: 飘散的烟
+Description: 百度贴吧去广告（把 Loon 插件 Tieba_remove_ads 的 MITM 规则改写成 App 内的网络层改写）
+ 开屏与云端配置类广告、首页信息流广告、帖内广告、吧头/吧内推广，
+ 我的页面与侧边抽屉的推广入口一并精简；日志 /var/mobile/Library/Logs/BaiduTBad.log

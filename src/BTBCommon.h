@@ -1,0 +1,48 @@
+/*
+ * BTBCommon.h —— 公共定义：规则枚举、运行时配置、日志
+ */
+#import <Foundation/Foundation.h>
+#include "btb_proto.h"
+
+typedef NS_ENUM(NSInteger, BTBRule) {
+    BTBRuleNone = 0,
+    /* JSON 改写 */
+    BTBRuleSyncConfig,        /* /c/s/sync            云端配置 */
+    BTBRuleProfile,           /* /c/u/user/profile    我的页面 */
+    BTBRuleForumGuide,        /* /c/f/forum/forumGuide 进吧搜索填充词 */
+    BTBRuleFrsBottom,         /* /c/f/frs/frsBottom   吧内底楼活动 */
+    BTBRuleSidebarHome,       /* /c/f/sidebar/home    侧边抽屉 */
+    /* 直接本地应答，不发请求 */
+    BTBRuleBlockJSON,         /* reject_dict(200)     {} */
+    BTBRuleMockStartPage,     /* 搜索热榜 mock        {"no":0,"error":"success"} */
+    BTBRuleBlockHost,         /* 180.76.76.200 空响应 */
+    /* protobuf 改写 */
+    BTBRuleProtoFrsPage,      /* /c/f/frs/page */
+    BTBRuleProtoGetFeedAd,    /* /c/f/ad/getFeedAd */
+    BTBRuleProtoAdBid,        /* /c/b/ad/adBid */
+    BTBRuleProtoPbPageOld,    /* /c/f/pb/page cmd=302001 */
+    BTBRuleProtoPbPageList,   /* /c/f/pb/page cmd=309751 */
+    BTBRuleProtoPersonalized, /* /c/f/excellent/personalized */
+    BTBRuleProtoThreadList,   /* /c/f/frs/threadlist */
+    BTBRuleProtoGeneralTab,   /* /c/f/frs/generalTabList */
+};
+
+/* 运行时配置（读 /var/mobile/Library/Preferences/com.ps.baidutbad.plist） */
+extern BOOL BTBEnabled;           /* 总开关，默认 YES */
+extern BOOL BTBFilterVideoThread; /* 拦截推荐页视频帖，默认 YES（同 Loon 参数默认 true） */
+extern BOOL BTBDebugLog;          /* 详细日志，默认 NO */
+
+void BTBLoadConfig(void);
+void BTBLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+void BTBLogAlways(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+/* 每个进程前 N 条事件无论开关都写，便于装机后确认是否真的拦到了请求 */
+void BTBLogEvent(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+
+/* 规则匹配 */
+BTBRule BTBRuleForURL(NSURL *url);
+
+/* 本地直接应答的响应体；返回 nil 表示需要真正走网络 */
+NSData *BTBCannedBodyForRule(BTBRule rule);
+
+/* 响应体改写；返回 nil 表示原样放行 */
+NSData *BTBRewriteBodyForRule(BTBRule rule, NSData *body, NSURL *url);

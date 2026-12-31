@@ -1148,3 +1148,10 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - 修法：
   1. 主路径改为**自己 `popViewControllerAnimated:NO`**（在滑出动画结束后、页面已在屏外时执行），宿主 `navigationViewDidClickBackButton:` / `onBack` 降级为兜底：只有当栈深没变（宿主/POP 被拦）时才调，且 `setAnimationsEnabled:NO` + `CATransaction disableActions/0` 一起关。
   2. 滑出动画时长改为**按手指速度算**：`dur = (W - dx) / max(|vx|,700…900)`，夹在 0.10~0.30s，并加 `UIViewAnimationOptionBeginFromCurrentState`；此前固定 0.24s + easeOut，从半程 202pt 一路缓到 375pt，观感就是"左半屏快、中间突然慢"。
+
+## 1.9.4
+- 用户反馈三点：①主页返回已正常（跟手/速度/无二次动画达标）；②关注、粉丝二级页"动画与手势距离不同步，比滑动更快更宽"；③其它二级页面没有右滑返回，要求全 App 覆盖。
+- ②根因：这两页的 `vc.view` 是 `UIView 375x712@(19,100)`（不满屏，贴在 wrapper 里），而位移目标被选成了 `UINavigationTransitionView`。宿主自绘导航条等外层容器不跟着动，页面内部又有自己的几何，视觉上就成了"内容滑得比手指快、比手指宽"。
+  修法：位移目标统一改成**整个 `nav.view`**（含自绘导航条，整页 1:1 跟手）；下层页改为插到 `nav.view.superview` 里、位于 `nav.view` 之下，并只用它的快照参与动画；手势 translation/velocity 改在 `window` 坐标系取（因为被位移的就是 gesture 的 view 本身）。
+- ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
+  修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。

@@ -643,17 +643,21 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
     }
 }
 
-/* ---------- 自建跟手返回动画状态 ---------- */
+/* ---------- 自建跟手返回动画 ----------
+ * 位移目标是**整个 nav.view**（宿主自绘导航条也在里面），整页含导航条 1:1 跟手，
+ * 不会出现"内容在动、导航条不动"或"位移比手指宽"的错位。
+ * 下层页面插到 nav.view 的父视图里、位于 nav.view 之下，并只用它的**快照**参与动画。 */
 static __unsafe_unretained UINavigationController *gAniNav = nil;
 static __unsafe_unretained UIViewController *gAniTop = nil;
 static __unsafe_unretained UIViewController *gAniBelow = nil;
-static BOOL gAniReady = NO;
-static BOOL gAniOwnBelow = NO;
+static __unsafe_unretained UIView *gAniTarget = nil;      /* nav.view */
+static __unsafe_unretained UIView *gAniHost = nil;        /* nav.view.superview */
+static __unsafe_unretained UIView *gAniShown = nil;       /* 参与动画的下层视图（快照或真实页面） */
+static BOOL gAniOwnShown = NO;
 static CGRect gAniBelowFrame = {0};
+static BOOL gAniReady = NO;
 static CGFloat gAniW = 375.0;
 static CGFloat gAniDX = 0;
-static __unsafe_unretained UIView *gAniTarget = nil;
-static __unsafe_unretained UIView *gAniSnap = nil;   /* 下层页的快照：动画只动快照，避免真实页面首帧渲染掉帧 */   /* 真正被位移的那一层（导航容器内的顶层包装，避免被 wrapper 裁剪） */
 static CADisplayLink *gAniLink = nil;
 
 @interface BTBMySwipeTicker : NSObject
@@ -661,17 +665,17 @@ static CADisplayLink *gAniLink = nil;
 @end
 @implementation BTBMySwipeTicker
 - (void)tick:(CADisplayLink *)l {
-    if (!gAniReady || !gAniTop) { [l invalidate]; gAniLink = nil; return; }
+    if (!gAniReady || !gAniTarget) { [l invalidate]; gAniLink = nil; return; }
     @try {
-        CGFloat tx = gAniTop.view.transform.tx;
-        if (fabs(tx - gAniDX) > 0.4) {         /* 被宿主 layout 抹掉/没贴上，立刻补 */
-            gAniTop.view.transform = CGAffineTransformMakeTranslation(gAniDX, 0);
-            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
-            if (bg) bg.transform = CGAffineTransformMakeTranslation(gAniDX * 0.28 - 0.28 * gAniW, 0);
-        }
+        if (fabs(gAniTarget.transform.tx - gAniDX) > 0.4)
+            gAniTarget.transform = CGAffineTransformMakeTranslation(gAniDX, 0);
+        CGFloat bx = gAniDX * 0.28 - 0.28 * gAniW;
+        if (gAniShown && fabs(gAniShown.transform.tx - bx) > 0.8)
+            gAniShown.transform = CGAffineTransformMakeTranslation(bx, 0);
     } @catch (NSException *e) { }
 }
 @end
+
 @interface BTBEdgeBackHandler : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UINavigationController *nav;
 @property (nonatomic, weak) UINavigationController *pendingNav;
@@ -783,74 +787,77 @@ static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
 /* 宿主返回没生效（栈没变）就兜底 pop 一次 */
 
 /* ---------- 自建跟手返回动画（不依赖 UIKit 交互式转场，不会有取消中间态） ---------- */
+static void BTBMySwipeStopTicker(void);
+static void BTBMySwipeStartTicker(void);
 
-static BTBMySwipeTicker *gAniTicker = nil;
-
-static void BTBMySwipeStartTicker(void) {
-    if (gAniLink) return;
-    if (!gAniTicker) gAniTicker = [BTBMySwipeTicker new];
-    gAniLink = [CADisplayLink displayLinkWithTarget:gAniTicker selector:@selector(tick:)];
-    [gAniLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-}
 static void BTBMySwipeStopTicker(void) {
     if (gAniLink) { [gAniLink invalidate]; gAniLink = nil; }
 }
-
-static void BTBMySwipeReset(void) {
-    @try { if (gAniTarget) gAniTarget.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
-    @try { if (gAniSnap) [gAniSnap removeFromSuperview]; } @catch (NSException *e) { }
-    if (gAniOwnBelow && gAniBelow) {
-        @try {
-            UIView *bv = gAniBelow.view;
-            bv.transform = CGAffineTransformIdentity;
-            if (bv.superview == gAniNav.view) [bv removeFromSuperview];
-            bv.frame = gAniBelowFrame;
-        } @catch (NSException *e) { }
-    }
-    BTBMySwipeStopTicker();
-    gAniDX = 0; gAniTarget = nil;
-    gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
+static void BTBMySwipeStartTicker(void) {
+    if (gAniLink) return;
+    static BTBMySwipeTicker *tk = nil;
+    if (!tk) tk = [BTBMySwipeTicker new];
+    gAniLink = [CADisplayLink displayLinkWithTarget:tk selector:@selector(tick:)];
+    [gAniLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
-/* 准备：把下一层页面的 view 垫在当前页下面，当前页跟着手指位移 */
+static void BTBMySwipeReset(void) {
+    BTBMySwipeStopTicker();
+    @try {
+        if (gAniShown && gAniOwnShown) [gAniShown removeFromSuperview];
+        if (gAniBelow && gAniOwnShown) {
+            gAniBelow.view.transform = CGAffineTransformIdentity;
+            gAniBelow.view.frame = gAniBelowFrame;
+        }
+        if (gAniTarget) gAniTarget.transform = CGAffineTransformIdentity;
+    } @catch (NSException *e) { }
+    gAniDX = 0;
+    gAniNav = nil; gAniTop = nil; gAniBelow = nil;
+    gAniTarget = nil; gAniHost = nil; gAniShown = nil;
+    gAniReady = NO; gAniOwnShown = NO;
+}
+
+/* 准备：把下层页垫在 nav.view 下面（父视图里），并取它的快照参与动画 */
 static BOOL BTBMySwipePrepare(UINavigationController *n) {
     if (!n || n.viewControllers.count < 2) return NO;
     if (gAniReady && gAniNav == n) return YES;
     if (gAniReady) BTBMySwipeReset();
     UIViewController *top = n.topViewController;
     UIViewController *below = n.viewControllers[n.viewControllers.count - 2];
-    if (!top || !below || top == below) return NO;
+    UIView *navView = n.view;
+    UIView *host = navView.superview;
+    if (!top || !below || top == below || !host || !navView.window) return NO;
     @try {
         [below loadViewIfNeeded];
         UIView *bv = below.view;
-        UIView *tv = top.view;
-        if (!bv || !tv || tv.superview == nil) return NO;
-        gAniW = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
-        UIView *target = tv;
-        while (target.superview && target.superview != n.view) target = target.superview;
-        if (target == n.view) { BTBLogAlways(@"[my] 右滑：页面直接被导航容器持有，跳过跟手"); return NO; }
-        gAniTarget = target;
-        BTBLogAlways(@"[my] 右滑：跟手层=%@(%.0fx%.0f) 页面层=%@(%.0fx%.0f) 父=%@",
-                     NSStringFromClass([target class]), target.frame.size.width, target.frame.size.height,
-                     NSStringFromClass([tv class]), tv.frame.size.width, tv.frame.size.height,
-                     NSStringFromClass([tv.superview class]));
+        if (!bv) return NO;
+        gAniW = navView.bounds.size.width > 1 ? navView.bounds.size.width : 375.0;
         gAniNav = n; gAniTop = top; gAniBelow = below;
-        gAniOwnBelow = (bv.superview != n.view);
+        gAniTarget = navView; gAniHost = host;
         gAniBelowFrame = bv.frame;
-        if (gAniOwnBelow) {
-            if (bv.superview) [bv removeFromSuperview];
-            bv.frame = n.view.bounds;
-            [n.view insertSubview:bv atIndex:0];
-            UIView *snap = [bv snapshotViewAfterScreenUpdates:YES];
-            if (snap) {                                  /* 只动快照：真实页面首帧渲染不掉帧 */
-                snap.frame = n.view.bounds;
-                NSUInteger idx = [n.view.subviews indexOfObject:bv];
-                [n.view insertSubview:snap atIndex:(idx == NSNotFound ? 0 : idx + 1)];
-                snap.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
-                gAniSnap = snap;
-            }
+
+        NSUInteger idx = [host.subviews indexOfObject:navView];
+        if (idx == NSNotFound) idx = host.subviews.count;
+        if (bv.superview) [bv removeFromSuperview];
+        bv.frame = navView.frame;
+        [host insertSubview:bv atIndex:idx];
+        [host layoutIfNeeded];
+        UIView *snap = [bv snapshotViewAfterScreenUpdates:YES];
+        if (snap) {
+            snap.frame = bv.frame;
+            [host insertSubview:snap aboveSubview:bv];
+            [bv removeFromSuperview];                    /* 真实页面不参与动画，避免首帧掉帧 */
+            bv.frame = gAniBelowFrame;
+            gAniShown = snap;
+        } else {
+            gAniShown = bv;
         }
+        gAniOwnShown = YES;
+        if (gAniShown) gAniShown.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
         gAniReady = YES;
+        BTBLogAlways(@"[my] 右滑：跟手层=%@(%.0fx%.0f) 下层=%@ 快照=%@ 手势视图=%@",
+                     NSStringFromClass([navView class]), navView.bounds.size.width, navView.bounds.size.height,
+                     NSStringFromClass([below class]), snap ? @"是" : @"否", NSStringFromClass([host class]));
         return YES;
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] 右滑动画准备异常 %@", e.reason);
@@ -860,65 +867,53 @@ static BOOL BTBMySwipePrepare(UINavigationController *n) {
 }
 
 static void BTBMySwipeApply(CGFloat dx) {
-    if (!gAniReady || !gAniTop) return;
+    if (!gAniReady || !gAniTarget) return;
     if (dx < 0) dx = 0;
     if (dx > gAniW) dx = gAniW;
     gAniDX = dx;
     BTBMySwipeStartTicker();
     @try {
-        (gAniTarget ?: gAniTop.view).transform = CGAffineTransformMakeTranslation(dx, 0);
-        UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
-        if (bg) {
-            CGFloat k = 0.28 * gAniW;
-            bg.transform = CGAffineTransformMakeTranslation(dx * 0.28 - k, 0);
-        }
+        gAniTarget.transform = CGAffineTransformMakeTranslation(dx, 0);
+        if (gAniShown) gAniShown.transform = CGAffineTransformMakeTranslation(dx * 0.28 - 0.28 * gAniW, 0);
     } @catch (NSException *e) { }
 }
 
-/* 完成：自己把当前页滑出去（动画），动画结束再真正 pop(NO)，用户看不到跳变 */
+/* 完成：自己把整页滑出去，动画结束再 pop(NO)；全程没有交互式转场 */
 static void BTBMySwipeCommit(UINavigationController *n, CGFloat dur, void (^done)(void)) {
     if (!gAniReady || gAniNav != n) { if (done) done(); return; }
-    UIViewController *top = gAniTop;
     UIView *target = gAniTarget;
+    UIView *shown = gAniShown;
     CGFloat w = gAniW;
     BTBMySwipeStopTicker();
     gAniDX = w;
-    [UIView animateWithDuration:dur delay:0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+    [UIView animateWithDuration:dur delay:0
+                        options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
         @try {
             target.transform = CGAffineTransformMakeTranslation(w, 0);
-            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
-            if (bg) bg.transform = CGAffineTransformIdentity;
+            if (shown) shown.transform = CGAffineTransformIdentity;
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) {
         @try {
-            /* 关键：这里**不要**把 transform 复位。复位会让页面瞬间弹回屏幕中间，
-             * 紧接着宿主的返回动画再把它推走 —— 用户看到的就是"页面回来一次又飞走"。
-             * 保持屏外，等 pop 完成后再决定是否复位。 */
-            if (gAniSnap) { [gAniSnap removeFromSuperview]; gAniSnap = nil; }
-            if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
-            if (gAniOwnBelow && gAniBelow) {
-                UIView *bv = gAniBelow.view;
-                if (bv.superview == n.view) [bv removeFromSuperview];
-                bv.frame = gAniBelowFrame;
-            }
+            /* 不复位 target：页面留在屏外，复位会"弹回中间再被推走" */
+            if (shown && gAniOwnShown) [shown removeFromSuperview];
+            if (gAniBelow) { gAniBelow.view.transform = CGAffineTransformIdentity; gAniBelow.view.frame = gAniBelowFrame; }
         } @catch (NSException *e) { }
-        BTBMySwipeStopTicker();
-        gAniDX = 0; gAniTarget = nil;
-        gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
+        gAniShown = nil; gAniOwnShown = NO;
         if (done) done();
     }];
 }
 
 static void BTBMySwipeRollback(void) {
+    if (!gAniReady) return;
     BTBMySwipeStopTicker();
     gAniDX = 0;
-    if (!gAniReady) return;
     UIView *target = gAniTarget;
+    UIView *shown = gAniShown;
     [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
             target.transform = CGAffineTransformIdentity;
-            UIView *bg = gAniSnap ?: (gAniBelow ? gAniBelow.view : nil);
-            if (bg) bg.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
+            if (shown) shown.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) { BTBMySwipeReset(); }];
 }
@@ -1007,7 +1002,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 - (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
     UIGestureRecognizerState st = g.state;
     if (st == UIGestureRecognizerStateBegan) {
-        CGPoint t0 = [g translationInView:g.view];
+        CGPoint t0 = [g translationInView:(g.view.window ?: g.view)];
         self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
         UINavigationController *bn = [self navOfGesture:g] ?: [self currentNav];
         BTBMyUnstickNavState(bn, @"手势开始");
@@ -1028,7 +1023,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         }
         static int sTrack = 0;
         sTrack++;
-        CGFloat ddx = [g translationInView:g.view].x;
+        CGFloat ddx = [g translationInView:(g.view.window ?: g.view)].x;
         BTBMySwipeApply(ddx);
         if (sTrack % 8 == 1 || ddx > 200)
             BTBLogAlways(@"[my] 右滑跟踪 dx=%.0f 贴上=%.0f 跟手层=%@",
@@ -1044,8 +1039,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     if (self.verticalSession) { BTBMySwipeRollback(); return; }
     UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
     if (!n || n.viewControllers.count < 2) { BTBMySwipeRollback(); return; }
-    CGPoint t = [g translationInView:g.view];
-    CGPoint v = [g velocityInView:g.view];
+    CGPoint t = [g translationInView:(g.view.window ?: g.view)];
+    CGPoint v = [g velocityInView:(g.view.window ?: g.view)];
     CGFloat w = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
     BOOL complete = (t.x > w * 0.33) || (v.x > 500.0 && t.x > 30.0);
     BTBLogAlways(@"[my] 右滑：松手 dx=%.0f vx=%.0f 判=%@", t.x, v.x, complete ? @"通过" : @"回弹");
@@ -1225,7 +1220,7 @@ static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
 
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
-    if (BTBHandOverToHostGesture(nav)) return;
+    BTBHandOverToHostGesture(nav);        /* 先关掉宿主那条交互式手势（不再早退） */
     if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
         UIView *old = gBTBEdgeGesture.view;
         if (old) {
@@ -1276,6 +1271,7 @@ static void BTBMyPush(UIViewController *vc) {
 @interface UINavigationController (BTBMySwipe)
 @end
 @implementation UINavigationController (BTBMySwipe)
+- (void)btb_edge_pushViewController:(UIViewController *)vc animated:(BOOL)animated { }
 - (void)btb_reenableSwipe:(id)unused {
     BTBInstallEdgeBack(self);
 }
@@ -2123,15 +2119,27 @@ static void btb_uv_didMove_imp(id self, SEL _cmd) {
 - (void)btb_edge_viewDidAppear:(BOOL)animated;
 @end
 
+/* 任意页面 push 上来都补挂一次：覆盖全 App 的二级页 */
+static void btb_nav_push_imp(id self, SEL _cmd, UIViewController *vc, BOOL animated) {
+    [(UINavigationController *)self btb_edge_pushViewController:vc animated:animated];  /* 替换选择子 = 原实现 */
+    BTBInstallEdgeBack((UINavigationController *)self);
+    BTBMyUnstickNavState((UINavigationController *)self, @"push 完成");
+}
+
 static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
     [(UIViewController *)self btb_edge_viewDidAppear:animated];   /* 替换选择子 = 原实现 */
     UIWindow *w = ((UIViewController *)self).view.window;
     if (!w) w = [UIApplication sharedApplication].keyWindow;
     if (w) BTBInstallEdgeBackGlobal(w);
     UINavigationController *nav = [(UIViewController *)self navigationController];
-    if (nav && nav.viewControllers.count > 1) {
+    if ([self isKindOfClass:[UINavigationController class]]) nav = (UINavigationController *)self;
+    if (!nav) {
+        UIViewController *p = ((UIViewController *)self).parentViewController;
+        if ([p isKindOfClass:[UINavigationController class]]) nav = (UINavigationController *)p;
+    }
+    if (nav && nav.view.window) {
         BTBMyUnstickNavState(nav, @"页面出现");
-        BTBInstallEdgeBack(nav);
+        BTBInstallEdgeBack(nav);            /* 有二级页就挂；栈深 1 也挂上，pop 时才用得到 */
     }
 }
 
@@ -2361,6 +2369,20 @@ void BTBInstallMyPageHooks(void) {
                                 NSSelectorFromString(@"btb_edge_viewDidAppear:"),
                                 (IMP)btb_edge_appear_imp);
         BTBLogAlways(@"[my] 右滑：UIViewController -viewDidAppear 钩子=%s", ok ? "ok" : "fail");
+    {
+        /* push 钩子：全 App 所有二级页面都补挂一次右滑 */
+        BOOL ok2 = BTBSwizzleImp([UINavigationController class], @selector(pushViewController:animated:),
+                                 NSSelectorFromString(@"btb_edge_pushViewController:animated:"),
+                                 (IMP)btb_nav_push_imp);
+        BTBLogAlways(@"[my] 右滑：UINavigationController -pushViewController:animated: 钩子=%s", ok2 ? "ok" : "fail");
+        Class tbcNav = NSClassFromString(@"TBCNavigationController");
+        if (tbcNav) {
+            BOOL ok3 = BTBSwizzleImp(tbcNav, @selector(pushViewController:animated:),
+                                     NSSelectorFromString(@"btb_edge_pushViewController:animated:"),
+                                     (IMP)btb_nav_push_imp);
+            BTBLogAlways(@"[my] 右滑：TBCNavigationController -pushViewController:animated: 钩子=%s", ok3 ? "ok" : "fail");
+        }
+    }
     }
     {
         BOOL ok = BTBSwizzleImp([UIScrollView class], @selector(didMoveToWindow),

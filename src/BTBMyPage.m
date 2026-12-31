@@ -614,9 +614,21 @@ static UIViewController *BTBTopMostVC(void) {
  * 只有「滑完了」才 pop（非交互式）。中途松手＝什么都不做，绝不会留下半截状态。 */
 @interface BTBEdgeBackHandler : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UINavigationController *nav;
+@property (nonatomic, weak) UINavigationController *pendingNav;
+@property (nonatomic, assign) NSInteger pendingDepth;
 @end
 
 @implementation BTBEdgeBackHandler
+
+/* 宿主返回没生效（栈没变）就兜底 pop 一次 */
+- (void)verifyBack:(id)unused {
+    UINavigationController *n = self.pendingNav;
+    if (!n) return;
+    if ((NSInteger)n.viewControllers.count < self.pendingDepth) return;   /* 宿主自己走了 */
+    if (n.transitionCoordinator) return;
+    BTBLogAlways(@"[my] 右滑：宿主返回没生效，兜底 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
+    [n popViewControllerAnimated:YES];
+}
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     UINavigationController *n = self.nav;
     if (!n) return NO;
@@ -657,9 +669,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         return;
     }
     gLastPop = now; gLastNav = n;
-    BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
-                 t.x, v.x, (unsigned long)n.viewControllers.count);
-    [n popViewControllerAnimated:YES];
+
+    /* 优先走「宿主自己的返回逻辑」：自绘导航条的页面（个人主页容器 TBCRebornPersonalTabController
+     * 有 navigationViewDidClickBackButton:，吧列表有 onBack）在 pop 前后有自己的收尾动作，
+     * 直接 popViewController 容易把它留在半初始化状态 —— 这很可能就是「滑完就锁死」的真凶。 */
+    UIViewController *top = n.topViewController;
+    BOOL hostBack = NO;
+    if ([top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
+        hostBack = YES;
+        [top performSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:") withObject:nil];
+    } else if ([top respondsToSelector:NSSelectorFromString(@"onBack")]) {
+        hostBack = YES;
+        [top performSelector:NSSelectorFromString(@"onBack") withObject:nil];
+    }
+    self.pendingDepth = (NSInteger)n.viewControllers.count;
+    self.pendingNav = n;
+    if (hostBack) {
+        BTBLogAlways(@"[my] 右滑 → 走宿主返回（%@，dx=%.0f vx=%.0f 栈深=%lu）",
+                     NSStringFromClass([top class]), t.x, v.x, (unsigned long)self.pendingDepth);
+        [self performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
+    } else {
+        BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
+                     t.x, v.x, (unsigned long)self.pendingDepth);
+        [n popViewControllerAnimated:YES];
+    }
 }
 @end
 
@@ -788,9 +821,16 @@ static void BTBMyDedupeLabels(UIView *root) {
     while (stack.count && guard++ < 4000) {
         UIView *v = [stack lastObject];
         [stack removeLastObject];
+        if (v.hidden || v.alpha < 0.05) continue;                       /* 已经不可见的不算 */
         if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]]) [cands addObject:v];
         for (UIView *s in v.subviews) [stack addObject:s];
     }
+    /* 「按钮自己的字」（UIButton 本身，或按钮内部的 titleLabel）绝不能隐藏：
+     * 1.7.8 就是把它当成重复项隐藏了，结果按钮变成一个空框。 */
+    #define BTB_MY_IS_CONTROL_TEXT(x) \
+        (([x isKindOfClass:[UIButton class]]) || \
+         ([x isKindOfClass:[UILabel class]] && [((UIView *)x).superview isKindOfClass:[UIControl class]]))
+
     NSMutableArray *kept = [NSMutableArray array];
     NSInteger hidden = 0;
     for (UIView *v in cands) {
@@ -810,14 +850,25 @@ static void BTBMyDedupeLabels(UIView *root) {
             break;
         }
         if (!same) { [kept addObject:v]; continue; }
-        CGFloat sv = BTBMyBlueScore(v), sk = BTBMyBlueScore(same);
-        UIView *drop = (sv > sk + 0.05) ? same : v;      /* 留更蓝的那个 */
-        UIView *keep = (drop == same) ? v : same;
+
+        BOOL vCtrl = BTB_MY_IS_CONTROL_TEXT(v);
+        BOOL kCtrl = BTB_MY_IS_CONTROL_TEXT(same);
+        UIView *drop = nil;
+        if (vCtrl && !kCtrl) drop = same;        /* 留按钮自己的字 */
+        else if (!vCtrl && kCtrl) drop = v;
+        else if (!vCtrl && !kCtrl) {
+            /* 两层都是普通标签：留蓝色分量高的（按钮里那层是蓝色） */
+            drop = (BTBMyBlueScore(v) > BTBMyBlueScore(same) + 0.05) ? same : v;
+        } else {
+            continue;                             /* 都是控件的字，不动 */
+        }
+        UIView *keep = (drop == v) ? same : v;
+        if (drop == same) { [kept removeObjectIdenticalTo:same]; [kept addObject:keep]; }
         drop.hidden = YES;
         drop.alpha = 0.0;
-        if (drop == same) { [kept removeObjectIdenticalTo:same]; [kept addObject:keep]; }
         hidden++;
     }
+    #undef BTB_MY_IS_CONTROL_TEXT
     if (hidden) BTBLogAlways(@"[my] 去重：隐藏 %ld 个重复文案标签（%@）", (long)hidden, NSStringFromClass([root class]));
 }
 

@@ -898,3 +898,30 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 另一层 `hidden=YES; alpha=0`。日志 `[my] 去重：隐藏 N 个重复文案标签`。
 
 产物：`BaiduTBad_1.7.8_RootHide.deb`。
+
+## 1.7.9 (2026-12-31) —— 右滑改走宿主自己的返回逻辑；去重不再隐藏按钮自己的字
+
+### 1) 右滑「锁死」：改成调用宿主自己的返回
+1.7.8 日志里手势和 pop 都是成功的（`[my] 右滑 → 非交互 pop（dx=91 vx=34 栈深=2）` 连续三次），
+但同一份日志里紧接着出现 **新进程启动**（`22:26:43 BaiduTBad 1.7.8 载入 pid=16832`，之前是 16820），
+说明进程是**死掉重启**，不是单纯界面卡住 —— 也就是 pop 之后宿主那边崩了。
+
+自绘导航条的页面有自己的返回收尾：`TBCRebornPersonalTabController` 有
+`navigationViewDidClickBackButton:`，`TBCPersonFavouriteBarsViewController` 有 `onBack`。
+直接 `popViewControllerAnimated:` 会绕过它们的清理逻辑，把容器留在半初始化状态。
+
+1.7.9：
+- 右滑时**优先调用宿主自己的返回方法**（`navigationViewDidClickBackButton:` / `onBack`），
+  日志 `[my] 右滑 → 走宿主返回（类名，dx=.. vx=.. 栈深=..）`；
+- 0.5s 后确认栈深有没有真的减一，没减且没有进行中的转场 → 才兜底 `popViewControllerAnimated:`
+  （日志 `[my] 右滑：宿主返回没生效，兜底 pop`）；
+- 去抖与死锁自愈保留。
+
+### 2) 关注/粉丝页按钮变成空框（1.7.8 的回归）
+1.7.8 的去重把「按钮自己的字」也当重复项隐藏了（`去重：隐藏 6 个` → 按钮只剩边框）。
+1.7.9 立规矩：`UIButton` 本身、以及按钮内部的 `titleLabel` **永不隐藏**；
+- 一条重复里有一方是控件的字 → 隐藏另一方的普通标签；
+- 双方都是普通标签 → 留蓝色分量高的那层；
+- 双方都是控件的字 → 不动。
+
+产物：`BaiduTBad_1.7.9_RootHide.deb`。

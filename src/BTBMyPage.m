@@ -619,8 +619,14 @@ static UIViewController *BTBTopMostVC(void) {
 @implementation BTBEdgeBackHandler
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     UINavigationController *n = self.nav;
-    if (!n || n.viewControllers.count < 2) return NO;
-    if (n.transitionCoordinator) return NO;
+    if (!n) return NO;
+    if (n.viewControllers.count < 2) return NO;
+    if (n.transitionCoordinator) {
+        BTBLogAlways(@"[my] 右滑：被转场挡住（transitionCoordinator 还在 → 上一段转场没收尾）");
+        /* 卡住就自愈：0.8s 后仍然有转场挂者，说明真的死锁了，硬复位到根页（不动画，不会再产生转场） */
+        [n performSelector:NSSelectorFromString(@"btb_unstickNav") withObject:nil afterDelay:0.8];
+        return NO;
+    }
     return YES;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
@@ -628,6 +634,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     return NO;
 }
 - (void)handleEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        BTBLogAlways(@"[my] 右滑：手势开始");
+        return;
+    }
     if (g.state != UIGestureRecognizerStateEnded) return;
     UINavigationController *n = self.nav;
     if (!n || n.viewControllers.count < 2) return;
@@ -638,7 +648,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         BTBLogAlways(@"[my] 右滑未达阈值，忽略（dx=%.0f vx=%.0f）", t.x, v.x);
         return;
     }
-    if (n.transitionCoordinator) return;
+    /* 连滑去抖：0.9s 内同一 nav 只允许一次 pop（两次叠一起会把底栏/转场搞乱） */
+    static CFAbsoluteTime gLastPop = 0;
+    static __unsafe_unretained UINavigationController *gLastNav = nil;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (n == gLastNav && now - gLastPop < 0.9) {
+        BTBLogAlways(@"[my] 右滑：0.9s 内重复触发，忽略");
+        return;
+    }
+    gLastPop = now; gLastNav = n;
     BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
                  t.x, v.x, (unsigned long)n.viewControllers.count);
     [n popViewControllerAnimated:YES];
@@ -646,6 +664,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 @end
 
 static char kBTBEdgeBackKey;
+static char kBTBEdgePanKey;
+
+/* 把页面里的滚动/翻页 pan 绑成「等左缘手势先失败」。
+ * 关键：从屏幕左缘横向拖时，如果先被页面自己的横向翻页（个人主页的分页容器）吃掉，
+ * 手势半途被打断、宿主分页停在半截 —— 用户看到的就是「滑一半没成，然后什么都动不了」。 */
+static void BTBBindEdgePan(UINavigationController *nav, UIGestureRecognizer *edge) {
+    if (!nav || !edge) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:nav.view];
+    int guard = 0;
+    while (stack.count && guard++ < 800) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIPanGestureRecognizer *pan = ((UIScrollView *)v).panGestureRecognizer;
+            if (pan && pan != edge) [pan requireGestureRecognizerToFail:edge];
+        }
+        for (UIView *s in v.subviews) [stack addObject:s];
+    }
+}
 
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav || !nav.view) return;
@@ -661,6 +698,8 @@ static void BTBInstallEdgeBack(UINavigationController *nav) {
     p.delaysTouchesBegan = NO;
     [nav.view addGestureRecognizer:p];
     objc_setAssociatedObject(nav, &kBTBEdgeBackKey, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(nav, &kBTBEdgePanKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BTBBindEdgePan(nav, p);
 
     UIGestureRecognizer *sys = nav.interactivePopGestureRecognizer;
     if (sys && sys.enabled) {
@@ -696,55 +735,88 @@ static void BTBMyPush(UIViewController *vc) {
 - (void)btb_reenableSwipe:(id)unused {
     BTBInstallEdgeBack(self);
 }
+
+/* 死锁自愈：转场协调器挂着超过 0.8s 就硬复位到根页（animated:NO，不再产生新的转场） */
+- (void)btb_unstickNav {
+    if (!self.transitionCoordinator) return;
+    UIViewController *root = self.viewControllers.firstObject;
+    if (!root) return;
+    BTBLogAlways(@"[my] 右滑：转场死锁 → 硬复位导航栈（栈深=%lu，只留根页）",
+                 (unsigned long)self.viewControllers.count);
+    @try { [self setViewControllers:@[ root ] animated:NO]; } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 硬复位异常：%@", e.reason);
+    }
+    self.interactivePopGestureRecognizer.enabled = NO;
+}
 @end
 
-/* 关掉「关注按钮文字重叠」的双写：同一容器里出现完全同文本、且位置重叠的多个标签时，
- * 只留最先加进去的那个（宿主在 cell 复用/状态刷新时会二次 add 一个同文案标签）。 */
+/* 关注/粉丝页的「已关注」是**两层字**：一层灰、一层蓝，位置只差半个字（截图放大一目了然）。
+ * 宿主在 cell 刷新/复用时会在按钮背后多留一个标签。这里把「同文本且位置重叠」的归成一组，
+ * 每组只留一个，优先留蓝色那层（按钮自己的 titleLabel），把灰的那层隐掉。 */
+static CGFloat BTBMyBlueScore(UIView *v) {
+    UIColor *c = nil;
+    if ([v isKindOfClass:[UILabel class]]) c = ((UILabel *)v).textColor;
+    else if ([v isKindOfClass:[UIButton class]]) {
+        @try { c = [(UIButton *)v titleColorForState:UIControlStateNormal]; } @catch (NSException *e) { }
+    }
+    if (!c) return 0.5;
+    CGFloat r = 0, g = 0, bl = 0, al = 0;
+    if (![c getRed:&r green:&g blue:&bl alpha:&al]) {
+        CGColorRef cg = c.CGColor;
+        const CGFloat *comp = cg ? CGColorGetComponents(cg) : NULL;
+        if (!comp) return 0.5;
+        if (CGColorGetNumberOfComponents(cg) >= 3) { r = comp[0]; g = comp[1]; bl = comp[2]; }
+        else { r = g = bl = comp[0]; }
+    }
+    return bl - r;
+}
+
+static NSString *BTBMyTextOfView(UIView *v) {
+    NSString *t = nil;
+    if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+    else if ([v isKindOfClass:[UIButton class]]) {
+        @try { t = [(UIButton *)v titleForState:UIControlStateNormal]; } @catch (NSException *e) { }
+    }
+    return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 static void BTBMyDedupeLabels(UIView *root) {
     if (!root) return;
-    NSMutableArray *labels = [NSMutableArray array];
+    NSMutableArray *cands = [NSMutableArray array];
     NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     int guard = 0;
     while (stack.count && guard++ < 4000) {
         UIView *v = [stack lastObject];
         [stack removeLastObject];
-        if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]]) {
-            /* 按钮内部的 titleLabel 天生和按钮重叠，跳过，只看页面级标签 */
-            BOOL insideButton = [v isKindOfClass:[UILabel class]] &&
-                                [v.superview isKindOfClass:[UIControl class]];
-            if (!insideButton) [labels addObject:v];
-        }
+        if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]]) [cands addObject:v];
         for (UIView *s in v.subviews) [stack addObject:s];
     }
     NSMutableArray *kept = [NSMutableArray array];
     NSInteger hidden = 0;
-    for (UIView *v in labels) {
-        NSString *t = nil;
-        CGRect f = CGRectZero;
-        if ([v isKindOfClass:[UILabel class]]) {
-            t = ((UILabel *)v).text;
-            f = [v convertRect:v.bounds toView:root];
-        } else {
-            UIButton *b = (UIButton *)v;
-            @try { t = [b titleForState:UIControlStateNormal]; } @catch (NSException *e) { }
-            f = [v convertRect:v.bounds toView:root];
-        }
+    for (UIView *v in cands) {
+        NSString *t = BTBMyTextOfView(v);
         if (!t.length) continue;
-        BOOL dup = NO;
+        CGRect f = [v convertRect:v.bounds toView:root];
+        if (f.size.width < 8 || f.size.height < 8) continue;
+        UIView *same = nil;
         for (UIView *k in kept) {
-            NSString *kt = nil;
-            CGRect kf = CGRectZero;
-            if ([k isKindOfClass:[UILabel class]]) { kt = ((UILabel *)k).text; kf = [k convertRect:k.bounds toView:root]; }
-            else { @try { kt = [(UIButton *)k titleForState:UIControlStateNormal]; } @catch (NSException *e) { } kf = [k convertRect:k.bounds toView:root]; }
-            if (![kt isEqualToString:t]) continue;
+            NSString *kt = BTBMyTextOfView(k);
+            if (!kt.length || ![kt isEqualToString:t]) continue;
+            CGRect kf = [k convertRect:k.bounds toView:root];
             if (!CGRectIntersectsRect(kf, f)) continue;
             CGFloat iw = CGRectIntersection(kf, f).size.width;
-            if (iw < MIN(kf.size.width, f.size.width) * 0.5) continue;
-            dup = YES;
+            if (iw < MIN(kf.size.width, f.size.width) * 0.6) continue;
+            same = k;
             break;
         }
-        if (dup) { v.hidden = YES; v.alpha = 0.0; hidden++; }
-        else [kept addObject:v];
+        if (!same) { [kept addObject:v]; continue; }
+        CGFloat sv = BTBMyBlueScore(v), sk = BTBMyBlueScore(same);
+        UIView *drop = (sv > sk + 0.05) ? same : v;      /* 留更蓝的那个 */
+        UIView *keep = (drop == same) ? v : same;
+        drop.hidden = YES;
+        drop.alpha = 0.0;
+        if (drop == same) { [kept removeObjectIdenticalTo:same]; [kept addObject:keep]; }
+        hidden++;
     }
     if (hidden) BTBLogAlways(@"[my] 去重：隐藏 %ld 个重复文案标签（%@）", (long)hidden, NSStringFromClass([root class]));
 }
@@ -1430,6 +1502,30 @@ static void BTBMyCaptureProfileObject(id prof) {
     }
 }
 
+/* 新出现的滚动视图（切页/复用/下拉刷新头）也要绑 */
+@interface UIScrollView (BTBEdgeBindDecl)
+- (void)btb_uv_didMoveToWindow;
+@end
+
+static void btb_uv_didMove_imp(id self, SEL _cmd) {
+    [(UIScrollView *)self btb_uv_didMoveToWindow];   /* 替换选择子 = 原实现 */
+    UINavigationController *nav = nil;
+    UIView *p = ((UIView *)self).superview;
+    int guard = 0;
+    while (p && guard++ < 8) {
+        UIResponder *r = p;
+        while (r && ![r isKindOfClass:[UIViewController class]]) r = r.nextResponder;
+        if ([r isKindOfClass:[UIViewController class]] && ((UIViewController *)r).navigationController) {
+            nav = ((UIViewController *)r).navigationController;
+            break;
+        }
+        p = p.superview;
+    }
+    if (!nav) return;
+    UIGestureRecognizer *edge = objc_getAssociatedObject(nav, &kBTBEdgePanKey);
+    if (edge) BTBBindEdgePan(nav, edge);
+}
+
 /* 任何页面出现 → 给它的 nav 装自建右滑手势（宿主的帖子页/个人主页都走这条路） */
 @interface UIViewController (BTBMyEdgeDecl)
 - (void)btb_edge_viewDidAppear:(BOOL)animated;
@@ -1457,6 +1553,12 @@ void BTBInstallMyPageHooks(void) {
                                 NSSelectorFromString(@"btb_edge_viewDidAppear:"),
                                 (IMP)btb_edge_appear_imp);
         BTBLogAlways(@"[my] 右滑：UIViewController -viewDidAppear 钩子=%s", ok ? "ok" : "fail");
+    }
+    {
+        BOOL ok = BTBSwizzleImp([UIScrollView class], @selector(didMoveToWindow),
+                                NSSelectorFromString(@"btb_uv_didMoveToWindow"),
+                                (IMP)btb_uv_didMove_imp);
+        BTBLogAlways(@"[my] 右滑：UIScrollView -didMoveToWindow 钩子=%s", ok ? "ok" : "fail");
     }
     Class fv = NSClassFromString(@"FlutterView");
     if (!fv) {

@@ -871,3 +871,30 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
   它是最重的一层，而「我的」页已经换成自建原生页，这些视图整形钩子只剩开销、没有产出。保留 viewDidAppear / viewDidLayoutSubviews。
 
 产物：`BaiduTBad_1.7.7_RootHide.deb`。
+
+## 1.7.8 (2026-12-31) —— 右滑：抢在页面自身横向手势之前 / 去抖 / 死锁自愈；关注按钮双层字
+
+### 1) 右滑仍会「锁死」
+1.7.7 的日志证明自建手势本身是生效的（`[my] 右滑 → 非交互 pop（dx=104 vx=1130 栈深=2）` 多次成功），
+所以剩下的锁死不是「pop 起不来」，而是**从屏幕左缘横向拖时先被页面自己的横向翻页/滚动吃掉**：
+个人主页的分页容器（`TBCRebornPersonalTabController` 的 pageCollectionView）把这次拖动接过去，
+拖到一半松手 → 分页停在半截、宿主状态机不复位，之后右滑和返回键一起失灵。
+
+1.7.8 三件事：
+1. **绑定手势优先级**：给导航栈里所有 `UIScrollView` 的 `panGestureRecognizer` 都挂
+   `requireGestureRecognizerToFail:` 我们的左缘手势 —— 左缘拖动先归我们，页面翻页不许抢；
+   新出现的滚动视图（切页、cell 复用、下拉刷新头）通过 `UIScrollView -didMoveToWindow` 钩子补绑。
+2. **去抖**：同一 nav 0.9s 内只允许一次 pop（连续两次 pop 叠在一起会把底栏/转场搞乱）。
+3. **死锁自愈**：`shouldBegin` 发现 `transitionCoordinator` 还挂着 → 0.8s 后仍在就
+   `setViewControllers:@[根页] animated:NO` 硬复位（不动画，不会再产生半截转场），日志
+   `[my] 右滑：转场死锁 → 硬复位导航栈`。
+
+新增诊断日志：`[my] 右滑：手势开始` / `[my] 右滑：被转场挡住…` / `[my] 右滑未达阈值，忽略`。
+
+### 2) 「已关注」文字重叠
+截图放大后看清了：是**两层字**——一层灰、一层蓝，位置差半个字，大小也不同。
+1.7.7 的去重只比较「同一段文字 + 位置重叠」，但跳过了按钮内部的 `titleLabel`，所以没命中。
+1.7.8 改成把按钮也纳入候选，并按**蓝色分量**择优：同组里 `blue - red` 更高的留下（蓝色是按钮自己的字），
+另一层 `hidden=YES; alpha=0`。日志 `[my] 去重：隐藏 N 个重复文案标签`。
+
+产物：`BaiduTBad_1.7.8_RootHide.deb`。

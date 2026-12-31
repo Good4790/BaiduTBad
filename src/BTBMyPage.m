@@ -162,6 +162,10 @@ typedef NS_ENUM(NSInteger, BTBMyStatKind) {
 static UIImage *BTBMySymbol(NSString *name, CGFloat pt);
 static NSDictionary *BTBMyResolveUser(void);
 static NSDictionary *BTBMyResolveCounts(void);
+static void BTBMyCaptureProfileObject(id prof);
+static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out);
+static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMutableArray *trace);
+static NSArray *BTBMyDumpIvars(id obj, int depth, NSMutableArray *out);
 static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value);
 static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel);
@@ -527,11 +531,37 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
 @end
 @implementation UIViewController (BTBMyTab)
 - (void)btbJumpToTab:(NSNumber *)idx {
-    NSInteger i = idx.integerValue;
+    NSInteger want = idx.integerValue;
     @try {
+        NSArray *segs = nil;
+        @try { segs = [self valueForKey:@"segmentArray"]; } @catch (NSException *e) { segs = nil; }
+        NSMutableArray *titles = [NSMutableArray array];
+        if ([segs isKindOfClass:[NSArray class]]) {
+            for (id o in segs) {
+                NSString *t = nil;
+                if ([o isKindOfClass:[NSString class]]) t = o;
+                else if ([o respondsToSelector:NSSelectorFromString(@"title")]) {
+                    @try { t = [o valueForKey:@"title"]; } @catch (NSException *e) { t = nil; }
+                }
+                [titles addObject:(t ?: [o description])];
+            }
+        }
+        BTBLogAlways(@"[my] 分段：%@（想去的 tab=%ld）", titles.count ? [titles componentsJoinedByString:@"/"] : @"(空)", (long)want);
+
+        NSInteger target = -1;
+        if (want == 2) {           /* 帖子页：按文案找 */
+            for (NSUInteger i = 0; i < titles.count; i++) {
+                if ([[titles objectAtIndex:i] rangeOfString:@"帖子"].location != NSNotFound ||
+                    [[titles objectAtIndex:i] rangeOfString:@"主贴"].location != NSNotFound) { target = (NSInteger)i; break; }
+            }
+            if (target < 0 && titles.count >= 2) target = (NSInteger)titles.count - 1;
+        } else {
+            target = want;
+        }
+        if (target < 0 || (titles.count && target >= (NSInteger)titles.count)) target = 0;
         if ([self respondsToSelector:NSSelectorFromString(@"gotoTabPageWithIndex:")]) {
-            BTBCallInt1(self, @"gotoTabPageWithIndex:", i);
-            BTBLogAlways(@"[my] 分页已拨到 tab=%ld（%@）", (long)i, NSStringFromClass([self class]));
+            BTBCallInt1(self, @"gotoTabPageWithIndex:", target);
+            BTBLogAlways(@"[my] 分页已拨到 tab=%ld（%@）", (long)target, NSStringFromClass([self class]));
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] 拨页异常：%@", e.reason);
@@ -911,6 +941,29 @@ static NSDictionary *BTBMyResolveUser(void) {
     return d;
 }
 
+/* 我的页自己不会发个人信息请求（Flutter 那份走 Dart 的 HTTP，我们看不到），
+   所以挂载时若没有数字，就静默建一个个人页容器、强制加载它的 view，让它用原生网络栈拉一次；
+   拉到后由 TBCPersonalInfoModel -setProfile: 的钩子把数字抽出来并通知页面刷新。 */
+static id gBTBMyProbeVC = nil;
+
+static void BTBMyProbeProfileLoad(NSString *uid) {
+    if (gBTBMyProbeVC) return;
+    Class c = NSClassFromString(@"TBCRebornPersonalTabController");
+    if (!c) return;
+    id vc = BTBCall0([c alloc], @"init");
+    if (!vc) return;
+    BTBCallVoid1(vc, @"setUserID:", uid.length ? uid : @"");
+    BTBCallBool1(vc, @"setIsHost:", YES);
+    gBTBMyProbeVC = vc;
+    @try {
+        UIView *v = [vc view];      /* 触发 viewDidLoad：setupModel / setupPersonalInfoModel */
+        (void)v;
+        BTBLogAlways(@"[my] 已静默拉起个人信息请求（容器 %@）", NSStringFromClass([vc class]));
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 静默探测异常：%@", e.reason);
+    }
+}
+
 #pragma mark - 挂载（点中「我的」立刻挂，不等 Flutter 起来）
 
 static const void *kBTBMyPageKey = &kBTBMyPageKey;
@@ -963,6 +1016,9 @@ void BTBMyEnsureForTab(void) {
         objc_setAssociatedObject(host, kBTBMyPageKey, page, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSDictionary *u = BTBMyResolveUser();
         [page fillWithUser:u];
+        if (!u[@"follow"] || !u[@"fans"] || !u[@"forum"]) {
+            BTBMyProbeProfileLoad(u[@"uid"]);
+        }
         BTBLogAlways(@"[my] 页面自检：子视图=%lu 昵称=%@ 关注=%@ 粉丝=%@ 吧=%@ 入口数=%lu",
                      (unsigned long)page.content.subviews.count, page.nameLabel.text ?: @"(空)",
                      u[@"follow"] ?: @"-", u[@"fans"] ?: @"-", u[@"forum"] ?: @"-",
@@ -1003,7 +1059,89 @@ static void btb_fv_didMove(void *self, SEL _cmd) {
     depth--;
 }
 
+static void btb_pim_setProfile(id self, SEL _cmd, id prof) {
+    ((void (*)(id, SEL, id))objc_msgSend)(self, NSSelectorFromString(@"btb_pim_setProfile:"), prof);
+    BTBMyCaptureProfileObject(prof);
+}
+
+static void btb_pinfo_setModel(id self, SEL _cmd, id model) {
+    ((void (*)(id, SEL, id))objc_msgSend)(self, NSSelectorFromString(@"btb_pinfo_setModel:"), model);
+    if (!model) return;
+    id prof = BTBMyKVC(model, @"profile");
+    if (prof) BTBMyCaptureProfileObject(prof);
+    else BTBMyCaptureProfileObject(model);
+}
+
+static void btb_pmgr_setCached(id self, SEL _cmd, id prof) {
+    ((void (*)(id, SEL, id))objc_msgSend)(self, NSSelectorFromString(@"btb_pmgr_setCached:"), prof);
+    BTBMyCaptureProfileObject(prof);
+}
+
+static void BTBMyInstallCountHooks(void) {
+    Class m = NSClassFromString(@"TBCPersonalInfoModel");
+    if (m) {
+        BOOL ok = BTBSwizzleImp(m, NSSelectorFromString(@"setProfile:"),
+                                NSSelectorFromString(@"btb_pim_setProfile:"), (IMP)btb_pim_setProfile);
+        BTBLogAlways(@"[my] 统计钩子 TBCPersonalInfoModel -setProfile: =%s", ok ? "ok" : "fail");
+    }
+    Class pm = NSClassFromString(@"TBCPersonalInfoManager");
+    if (pm) {
+        BOOL ok1 = BTBSwizzleImp(pm, NSSelectorFromString(@"setPersonalInfoModel:"),
+                                 NSSelectorFromString(@"btb_pinfo_setModel:"), (IMP)btb_pinfo_setModel);
+        BOOL ok2 = BTBSwizzleImp(pm, NSSelectorFromString(@"setCachedProfile:"),
+                                 NSSelectorFromString(@"btb_pmgr_setCached:"), (IMP)btb_pmgr_setCached);
+        BTBLogAlways(@"[my] 统计钩子 manager setPersonalInfoModel=%s setCachedProfile=%s",
+                     ok1 ? "ok" : "fail", ok2 ? "ok" : "fail");
+    }
+}
+
+/* 把一个 profile 对象（含 user / profile / *InfoItem 子对象）里的数字全挖出来并缓存 */
+static void BTBMyCaptureProfileObject(id prof) {
+    if (!prof) return;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSMutableArray *trace = [NSMutableArray array];
+    BTBMyScanNumbers(prof, 0, d, trace);
+    if (d.count) BTBProfileCountsMerge(d);
+    static NSString *sLastDump = nil;
+    NSString *dump = [NSString stringWithFormat:@"%@", [BTBMyDumpIvars(prof, 0, [NSMutableArray array]) componentsJoinedByString:@","]];
+    if (![dump isEqualToString:sLastDump ?: @""]) {
+        sLastDump = dump;
+        BTBLogAlways(@"[my] profile 结构：%@", dump.length > 700 ? [dump substringToIndex:700] : dump);
+    }
+    if (!d.count) BTBLogAlways(@"[my] profile 里没挖到数字（%@）", NSStringFromClass([prof class]));
+}
+
+/* 诊断用：打印对象的 ivar 名 + 对象类名（两层） */
+static NSArray *BTBMyDumpIvars(id obj, int depth, NSMutableArray *out) {
+    if (!obj || depth > 1) return out;
+    unsigned int cnt = 0;
+    Ivar *ivs = class_copyIvarList(object_getClass(obj), &cnt);
+    if (!ivs) return out;
+    NSString *owner = NSStringFromClass([obj class]);
+    for (unsigned int k = 0; k < cnt && out.count < 60; k++) {
+        const char *cn = ivar_getName(ivs[k]);
+        if (!cn) continue;
+        const char *enc = ivar_getTypeEncoding(ivs[k]);
+        if (enc && enc[0] == '@') {
+            id child = nil;
+            @try { child = object_getIvar(obj, ivs[k]); } @catch (NSException *e) { child = nil; }
+            if (child) {
+                [out addObject:[NSString stringWithFormat:@"%@.%@=%@(对象)", owner, cn, NSStringFromClass([child class])]];
+                if (depth == 0) BTBMyDumpIvars(child, depth + 1, out);
+            }
+        } else if (enc) {
+            long long v = 0;
+            if (BTBMyNumFromIvar(obj, ivs[k], &v)) {
+                [out addObject:[NSString stringWithFormat:@"%@.%s=%lld", owner, cn, v]];
+            }
+        }
+    }
+    free(ivs);
+    return out;
+}
+
 void BTBInstallMyPageHooks(void) {
+    BTBMyInstallCountHooks();
     Class fv = NSClassFromString(@"FlutterView");
     if (!fv) {
         BTBLogAlways(@"[my] 未找到 FlutterView 类（仍可挂：点 tab 时挂载）");

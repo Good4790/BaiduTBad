@@ -51,6 +51,7 @@ void BTBLogEvent(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
 /* profile 接口（/c/u/user/profile）里抓到的关注/粉丝/吧数字；页面拿到后自己刷新 */
 NSDictionary *BTBProfileCountsCached(void);
+void BTBProfileCountsMerge(NSDictionary *d);
 extern NSString *const BTBProfileCountsReadyNotification;
 
 /* 规则匹配 */

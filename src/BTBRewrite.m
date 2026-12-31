@@ -652,6 +652,18 @@ NSDictionary *BTBProfileCountsCached(void) {
     }
 }
 
+void BTBProfileCountsMerge(NSDictionary *d) {
+    if (!d.count) return;
+    @synchronized([NSNotificationCenter class]) {
+        if (!gBTBProfCounts) gBTBProfCounts = [NSMutableDictionary dictionary];
+        [gBTBProfCounts addEntriesFromDictionary:d];
+    }
+    BTBLogAlways(@"[prof] 本地模型补充数字：%@", d);
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSNotification *note = [NSNotification notificationWithName:BTBProfileCountsReadyNotification object:nil];
+    [nc performSelectorOnMainThread:@selector(postNotification:) withObject:note waitUntilDone:NO];
+}
+
 static int BTBProfKeyKind(NSString *low) {
     if ([low rangeOfString:@"fans"].location != NSNotFound) return 2;
     if ([low rangeOfString:@"forum"].location != NSNotFound) return 3;

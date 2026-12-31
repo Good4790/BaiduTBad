@@ -669,3 +669,46 @@ marks = 收藏。它的方法表有 `marksModel` / `updateMarks` / `updateMarksB
 三项间距 24pt → 30pt，每项最小宽度 26pt，控件比文字上下各多 6pt（好点、不重叠）。
 
 产物：`BaiduTBad_1.7.1_RootHide.deb`。
+
+## 1.7.2 (2026-12-31) —— 统计数字改由原生模型钩子提供、我的帖子按分段标题定位
+
+### 1. 关注/粉丝/吧 还是「-」：这条路根本不是网络栈
+
+1.7.1 的日志给出了两个硬事实：
+```
+[my] 统计数据 关注=? 粉丝=? 吧=?（profile=TBCUserProfileItem；命中=无；接口=无）
+```
+- `接口=无`：`/c/u/user/profile` 的响应**从来没有经过我们的 NSURLProtocol**（整份日志只有 `rule=8` 的 pb 页请求）。
+  也就是说「我的」页的档案数据是 **Flutter 侧 Dart 的 HTTP 客户端**直接拉的，绕过了 NSURLSession ——
+  1.7.1 里加的 `BTBProfileCapture()` 抓不到任何东西。
+- `命中=无`：`TBCPersonalInfoManager.cachedProfile` 里连 `user` 子对象都是空的（磁盘缓存没有这份数据）。
+
+本版换成**原生模型钩子**（不依赖我们自己去发请求）：
+- swizzle `TBCPersonalInfoModel -setProfile:`、`TBCPersonalInfoManager -setPersonalInfoModel:`、`-setCachedProfile:`；
+  一头数据落地就把该对象（含 `user` / `profile` / `*InfoItem` 子对象）的**数字型 ivar 全挖出来**，
+  按名字含 forum/bar、fans、follow/concern 归类，缓存并 `postNotification:` 通知页面刷新。
+- 我的页挂载时如果还没有数字，就**静默建一个 `TBCRebornPersonalTabController`、强制加载它的 view**，
+  让宿主自己用原生网络栈拉一次个人信息（不显示、只取数），拿到后同一套钩子把数字送回来。
+  日志：`[my] 已静默拉起个人信息请求（容器 TBCRebornPersonalTabController）`。
+- 首次落地还会打一条对象结构诊断：`[my] profile 结构：TBCUserProfileItem.user=TBC…(对象),…`，
+  万一字段名不在预期里，这一行能直接看出真名。
+
+### 2. 我的帖子显示成主页
+
+1.7.1 用固定 `tab=2` 拨页，实测 `[my] 分页已拨到 tab=2` 之后看到的还是主页 feed ——
+说明这台机器上这个分段数组不是「主页/时间线/帖子」三页，索引 2 落在主页上。
+
+本版改成**按分段标题定位**：读容器的 `segmentArray`，把每项标题打出来
+```
+[my] 分段：主页/帖子（想去的 tab=2）
+```
+然后在标题里找含「帖子」或「主贴」的那一项再 `gotoTabPageWithIndex:`；找不到才退回最后一项。
+
+### 3. 消息页漏扫
+
+1.7.1 的样本日志只有 `@我的 | 点赞 | 回复 | 粉丝` —— 那只是顶部分段标题，
+各分类的实际列表在子 VC 的 UITableView 里，我们的扫描没继续往下走。本版：
+- 扫描节点上限 600 → 1500，样本 14 → 24 条；
+- 额外接管 `UITableView -layoutSubviews`（**只在祖先类名带 Message 时**才扫），这样滚动出来的新 cell 也会被处理。
+
+产物：`BaiduTBad_1.7.2_RootHide.deb`。

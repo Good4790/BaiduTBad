@@ -86,7 +86,7 @@ static void BTBMsgSweep(UIView *root) {
     int guard = 0;
     NSUInteger hits = 0;
     NSMutableArray *samples = [NSMutableArray array];
-    while (queue.count && guard++ < 600) {
+    while (queue.count && guard++ < 1500) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
 
@@ -109,7 +109,7 @@ static void BTBMsgSweep(UIView *root) {
             }
             continue;   /* 整条已隐藏，不再往里走 */
         }
-        if (t.length && samples.count < 14) {
+        if (t.length && samples.count < 24) {
             NSString *shortT = t.length > 20 ? [t substringToIndex:20] : t;
             if (![samples containsObject:shortT]) [samples addObject:shortT];
         }
@@ -158,7 +158,36 @@ static void BTBMsgSweepThrottled(UIView *root) {
 }
 @end
 
+/* 消息页里各分类列表是 UITableView（回复/赞/粉丝…），cell 随滚动新建，所以也接管它的布局；
+   只在祖先类名带 Message 时才扫，别影响别的表格。 */
+@implementation UITableView (BTBMsg)
+- (void)btbmsg_tb_layoutSubviews {
+    [self btbmsg_tb_layoutSubviews];
+    UIView *p = self;
+    int guard = 0;
+    BOOL inMsg = NO;
+    while (p && guard++ < 8) {
+        if ([NSStringFromClass([p class]) rangeOfString:@"Message"].location != NSNotFound) { inMsg = YES; break; }
+        p = p.superview;
+    }
+    if (inMsg) BTBMsgSweepThrottled(self);
+}
+@end
+
 void BTBInstallMsgHooks(void) {
+    {
+        Method m = class_getInstanceMethod([UITableView class], @selector(layoutSubviews));
+        Method r = class_getInstanceMethod([UITableView class], @selector(btbmsg_tb_layoutSubviews));
+        if (m && r) {
+            class_addMethod([UITableView class], @selector(layoutSubviews),
+                            method_getImplementation(m), method_getTypeEncoding(m));
+            class_addMethod([UITableView class], @selector(btbmsg_tb_layoutSubviews),
+                            method_getImplementation(r), method_getTypeEncoding(r));
+            method_exchangeImplementations(class_getInstanceMethod([UITableView class], @selector(layoutSubviews)),
+                                           class_getInstanceMethod([UITableView class], @selector(btbmsg_tb_layoutSubviews)));
+            BTBLogAlways(@"[msg] 已接管 UITableView 布局（消息页内扫描）");
+        }
+    }
     Class cv = NSClassFromString(@"TBCMessageCollectionView");
     if (cv) {
         Method m = class_getInstanceMethod(cv, @selector(layoutSubviews));

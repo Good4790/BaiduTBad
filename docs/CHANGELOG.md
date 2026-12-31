@@ -1156,6 +1156,18 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
 
+## 1.9.7（2026-01-01）
+
+**新功能：接管「设置 → 广告设置」两个开关**
+真机日志确认该页是原生 UITableView：`TBCCloseADSettingAutoCell / TBCCloseADSettingCell / TBCCloseDSPADSettingCell`，
+文案「超级会员去广告」「程序化广告屏蔽」，状态源 `TBCPersonalInfoManager -isCurrentUserCloseAD/-isCloseADOpened/-configIsCurrentUserCloseAD:`。
+
+- 状态源钉死 YES：宿主自己的去广告链路（帖子页/楼层广告位）随之全部生效，不再只靠我们逐个接口删字段。
+- `TBCCloseADSettingCell/ AutoCell -setObject:` 后强制开关 ON、`closeModel.closeAdIsOpen=YES`、`closeAdVipClose=NO`（这一位是"需要开通会员"）。
+- 干掉「立即开通 / 开通超级会员」字样（`vipLabel` + 文本扫描），`switchBtnPressed:` 与 `closeModelFail` 改为纯开关、不弹开通窗。
+- `TBCAdSettingViewController -didSelectObject:atIndexPath:` 拦截「超级会员去广告」行：不再跳会员中心，整行点击＝开开关。
+- `TBCCloseDSPADSettingCell -setObject:` 后同法强制 ON（字段名未知，用候选白名单试探 + 日志记录实际对象类，下一版按日志收紧）。
+
 ## 1.9.6（2026-01-01）
 
 **根因（决定性一步）**：1.9.5 日志证明「我的」这条栈的形状和我们原来的假设完全相反——

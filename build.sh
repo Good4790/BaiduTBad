@@ -24,7 +24,7 @@ VERSION=$(sed -n 's/^Version: //p' control/control | head -1)
 mkdir -p "$OUT_DIR" "$TMP"
 
 SRCS_C="$SRC_DIR/pb.c $SRC_DIR/btb_proto.c"
-SRCS_M="$SRC_DIR/BTBRewrite.m $SRC_DIR/BTBProtocol.m $SRC_DIR/BTBHooks.m $SRC_DIR/BTBTabs.m $SRC_DIR/BTBPersonal.m $SRC_DIR/BTBPPClass.m $SRC_DIR/BTBMyPage.m $SRC_DIR/BTBMsg.m"
+SRCS_M="$SRC_DIR/BTBRewrite.m $SRC_DIR/BTBProtocol.m $SRC_DIR/BTBHooks.m $SRC_DIR/BTBTabs.m $SRC_DIR/BTBPersonal.m $SRC_DIR/BTBPPClass.m $SRC_DIR/BTBMyPage.m $SRC_DIR/BTBMsg.m $SRC_DIR/BTBAdSetting.m"
 
 for ARCH in arm64 arm64e; do
   echo "== compile $ARCH"

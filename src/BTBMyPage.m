@@ -653,6 +653,35 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
 
 @implementation BTBEdgeBackHandler
 
+- (void)forceToRoot:(UINavigationController *)n {
+    if (!n) return;
+    if (n.viewControllers.count < 2) {
+        BTBLogAlways(@"[my] 右滑：栈已回到根页（%lu）", (unsigned long)n.viewControllers.count);
+        return;
+    }
+    UIViewController *root = n.viewControllers.firstObject;
+    BTBLogAlways(@"[my] 右滑：pop 无效，强制回根页（%lu → 1）", (unsigned long)n.viewControllers.count);
+    BTBMyLogNav(n, @"强制回根前");
+    @try {
+        [n setViewControllers:@[root] animated:NO];
+        BTBLogAlways(@"[my] 右滑：强制回根后栈深=%lu", (unsigned long)n.viewControllers.count);
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 右滑：强制回根抛异常 %@ %@", e.name, e.reason);
+    }
+}
+
+static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
+    if (!n) { BTBLogAlways(@"[nav] %@：空", tag); return; }
+    NSMutableArray *names = [NSMutableArray array];
+    for (UIViewController *v in n.viewControllers) [names addObject:NSStringFromClass([v class])];
+    UIViewController *top = n.topViewController;
+    BTBLogAlways(@"[nav] %@：%@ 栈=[%@] 在窗口=%d 栈顶在窗口=%d 呈现中=%@ 父=%@",
+                 tag, NSStringFromClass([n class]), [names componentsJoinedByString:@","],
+                 n.view.window != nil, top.view.window != nil,
+                 top.presentedViewController ? NSStringFromClass([top.presentedViewController class]) : @"-",
+                 top.parentViewController ? NSStringFromClass([top.parentViewController class]) : @"-");
+}
+
 /* 宿主返回没生效（栈没变）就兜底 pop 一次 */
 - (void)verifyBack:(id)unused {
     UINavigationController *n = self.pendingNav;
@@ -660,8 +689,33 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
     if ((NSInteger)n.viewControllers.count < self.pendingDepth) return;   /* 宿主自己走了 */
     if (n.transitionCoordinator) return;
     BTBLogAlways(@"[my] 右滑：宿主返回没生效，兜底 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
-    [n popViewControllerAnimated:YES];
+    BTBMyLogNav(n, @"兜底前");
+    @try {
+        id popped = [n popViewControllerAnimated:YES];
+        BTBLogAlways(@"[my] 右滑：pop 返回 %@，栈深=%lu",
+                     popped ? NSStringFromClass([popped class]) : @"nil", (unsigned long)n.viewControllers.count);
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 右滑：pop 抛异常 %@ %@", e.name, e.reason);
+    }
+    /* pop 还是没动栈 → 直接把这摞栈压回根页（对用户就是“退回上一屏”） */
+    [self performSelector:@selector(forceToRoot:) withObject:n afterDelay:0.35];
 }
+/* 手势装在那个 nav 的 UILayoutContainerView 上，它的 nextResponder 就是那个 UINavigationController —— 
+ * 这比从 keyWindow 一路找栈顶可靠得多（贴吧有多个并行导航栈，找错的栈 pop 了等于没反应）。 */
+- (UINavigationController *)navOfGesture:(UIGestureRecognizer *)g {
+    UIResponder *r = g.view.nextResponder;
+    int guard = 0;
+    while (r && guard++ < 6) {
+        if ([r isKindOfClass:[UINavigationController class]]) return (UINavigationController *)r;
+        if ([r isKindOfClass:[UIViewController class]]) {
+            UINavigationController *n = ((UIViewController *)r).navigationController;
+            if (n) return n;
+        }
+        r = r.nextResponder;
+    }
+    return nil;
+}
+
 - (UINavigationController *)currentNav {
     UIViewController *top = BTBTopMostVC();
     UINavigationController *n = top.navigationController;
@@ -670,7 +724,7 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    UINavigationController *n = [self currentNav];
+    UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
     if (!n) {
         BTBLogAlways(@"[my] 右滑：当前没有导航栈，忽略");
         return NO;
@@ -710,13 +764,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     if (g.state == UIGestureRecognizerStateBegan) {
         CGPoint t0 = [g translationInView:g.view];
         self.verticalSession = (fabs(t0.y) > fabs(t0.x) * 1.6);
+        BTBMyLogNav([self navOfGesture:g] ?: [self currentNav], @"手势开始");
         BTBLogAlways(@"[my] 右滑：手势开始（%@ dx=%.0f dy=%.0f%s）",
                      NSStringFromClass([g class]), t0.x, t0.y, self.verticalSession ? " 竖向，忽略" : "");
         return;
     }
     if (g.state != UIGestureRecognizerStateEnded) return;
     if (self.verticalSession) return;      /* 竖向拖动不当作返回 */
-    UINavigationController *n = [self currentNav];
+    UINavigationController *n = [self navOfGesture:g] ?: [self currentNav];
     if (!n || n.viewControllers.count < 2) return;
     CGPoint t = [g translationInView:g.view];
     CGPoint v = [g velocityInView:g.view];
@@ -759,6 +814,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
     } else {
         BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
                      t.x, v.x, (unsigned long)self.pendingDepth);
+        BTBMyLogNav(n, @"pop 前");
         @try {
             [n popViewControllerAnimated:YES];
             BTBLogAlways(@"[my] 右滑：pop 调用已返回");

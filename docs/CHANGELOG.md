@@ -926,6 +926,32 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
 
+## 1.8.4
+
+**1.8.3 真机日志的结论**
+
+手势终于起来了（`shouldBegin 通过（UIScreenEdgePanGestureRecognizer 栈深=2）` + `手势开始`），但两次都走到：
+
+```
+23:26:41.024 右滑 → 走 navigationViewDidClickBackButton:（TBCRebornPersonalTabController）
+23:26:41.528 右滑：宿主返回没生效，兜底 pop（栈深=2）
+23:26:42.008 shouldBegin 通过（栈深=2）      ← 1.4s 后又开始，栈深还是 2
+```
+
+即：宿主返回方法没效果、我们自己 `popViewControllerAnimated:` **也没效果**，栈深永远停在 2 —— 页面不动，
+用户感受到的就是「右滑锁死」。栈深度没变，说明我们动的那摞栈**很可能不是屏幕上这一摞**（贴吧同时存在多个并行导航栈，
+`BTBTopMostVC()` 摸到的是别处的一摞，pop 它等于白按）。
+
+**改法**
+
+1. **从手势自己的视图定位导航栈**：手势装在某个 `UILayoutContainerView` 上，它的 `nextResponder` 就是这个
+   `UINavigationController`。用 `navOfGesture:` 取代 `currentNav`（`shouldBegin` / `Began` / `Ended` 全走它，
+   找不到才回退旧路径）。
+2. **分级兜底 + 全量取证**：`[nav] 手势开始：UINavigationController 栈=[根,顶] 在窗口=1 栈顶在窗口=1 呈现中=- 父=-`；
+   pop 后打印返回对象与栈深；0.35s 后栈还没降，就 `setViewControllers:@[根页] animated:NO` 强制回根（视觉上就是退回上一屏）。
+3. 仍保留 `navigationViewDidClickBackButton:`（宿主自绘导航条页的收尾），但不再依赖它。
+
+
 ## 1.8.3
 
 **1.8.2 真机日志的结论（这次是定位到具体一行代码）**

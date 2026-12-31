@@ -925,3 +925,36 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - 双方都是控件的字 → 不动。
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
+
+## 1.8.0 (2026-12-31) —— 关注/粉丝页对调修正；右滑手势改挂 window + 直接点返回按钮
+
+### 1) 关注 / 粉丝 二级页搞反了
+1.7.9 日志实证：点「粉丝」时传的是 `type=1`，开出来那一页标题是**「我关注的人」**
+（`22:26:48 点击 粉丝 → TBCPersonAttentionViewController(type=1)` + 同期截图）。
+所以 `TBCPersonAttentionViewController initWithUserID:userSex:type:` 的语义是 **1=关注、0=粉丝**，
+1.8.0 已对调：关注 → 1，粉丝 → 0。
+
+### 2) 右滑「锁死」（1.7.9 里连手势都没起来）
+1.7.9 的日志里 **一条 `[my] 右滑：手势开始` 都没有** —— 说明手势根本没收到触摸。
+原因是它装在 `nav.view` 上：宿主重建/替换导航容器视图时，手势跟着旧视图一起被带走了。
+1.8.0 改成**只在 window 上装一次**（`[window addGestureRecognizer:]`），导航栈每次现算
+（`BTBTopMostVC().navigationController`），视图怎么重建都不影响。
+
+退出顺序也改成最贴近“用户点返回”的：
+1. 直接触发左上角返回按钮的 action（`navigationItem.leftBarButtonItem.target/action`，用 NSInvocation 传 item）；
+2. 没有按钮就调宿主自己的返回方法（`navigationViewDidClickBackButton:` / `onBack`）；
+3. 最后才 `popViewControllerAnimated:`；
+4. 0.5s 后校验栈深，没减再兜底 pop。
+
+日志：`[my] 右滑：左缘手势已装到 window（…）`、`[my] 右滑 → 触发宿主返回按钮 X - y`、
+`[my] 右滑 → 走宿主返回…`、`[my] 右滑：宿主返回没生效，兜底 pop`。
+
+### 3) 「已关注」两层字还在（去重阈值卡住了）
+两层字只错半个字，重叠宽度往往不到较小者宽度的 60%，1.7.7/1.7.9 的判重阈值把真重复全过滤掉了。
+1.8.0 判重改成两条路，命中任一即算：
+- ① **同一个父容器**里的同文案（宿主最爱往按钮容器里再 add 一个标签）；
+- ② 位置重叠 ≥ 较小者宽度的 **30%**（原 60%）。
+隐藏规则不变：控件自己的字（UIButton 本身 / 其 titleLabel）永不隐藏，优先隐藏普通标签，
+双方都是普通标签时留蓝色分量高的。
+
+产物：`BaiduTBad_1.8.0_RootHide.deb`。

@@ -612,6 +612,35 @@ static UIViewController *BTBTopMostVC(void) {
  * 一旦 interactive transition 起了又没完成，transitionCoordinator 挂住，右滑和返回键一起废。
  * 所以彻底不用系统那套：关掉 interactivePopGestureRecognizer，自己装一个屏幕左缘手势，
  * 只有「滑完了」才 pop（非交互式）。中途松手＝什么都不做，绝不会留下半截状态。 */
+/* 最像用户操作的退出：直接触发导航条左上角返回按钮的 action */
+static BOOL BTBInvokeBackButton(UIViewController *top) {
+    if (!top) return NO;
+    UIBarButtonItem *item = top.navigationItem.leftBarButtonItem;
+    if (!item && top.navigationItem.leftBarButtonItems.count) {
+        item = [top.navigationItem.leftBarButtonItems objectAtIndex:0];
+    }
+    id target = item.target;
+    SEL action = item.action;
+    if (!target || !action) return NO;
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:action];
+        if (!sig) return NO;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = target;
+        inv.selector = action;
+        if (sig.numberOfArguments > 2) {
+            UIBarButtonItem *a = item;
+            [inv setArgument:&a atIndex:2];
+        }
+        [inv invoke];
+        BTBLogAlways(@"[my] 右滑 → 触发宿主返回按钮 %@ - %@", NSStringFromClass([target class]), NSStringFromSelector(action));
+        return YES;
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 右滑：触发返回按钮异常 %@", e.reason);
+        return NO;
+    }
+}
+
 @interface BTBEdgeBackHandler : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UINavigationController *nav;
 @property (nonatomic, weak) UINavigationController *pendingNav;
@@ -629,8 +658,15 @@ static UIViewController *BTBTopMostVC(void) {
     BTBLogAlways(@"[my] 右滑：宿主返回没生效，兜底 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
     [n popViewControllerAnimated:YES];
 }
+- (UINavigationController *)currentNav {
+    UIViewController *top = BTBTopMostVC();
+    UINavigationController *n = top.navigationController;
+    if (!n && [top isKindOfClass:[UINavigationController class]]) n = (UINavigationController *)top;
+    return n;
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    UINavigationController *n = self.nav;
+    UINavigationController *n = [self currentNav];
     if (!n) return NO;
     if (n.viewControllers.count < 2) return NO;
     if (n.transitionCoordinator) {
@@ -651,7 +687,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         return;
     }
     if (g.state != UIGestureRecognizerStateEnded) return;
-    UINavigationController *n = self.nav;
+    UINavigationController *n = [self currentNav];
     if (!n || n.viewControllers.count < 2) return;
     CGPoint t = [g translationInView:g.view];
     CGPoint v = [g velocityInView:g.view];
@@ -674,19 +710,22 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
      * 有 navigationViewDidClickBackButton:，吧列表有 onBack）在 pop 前后有自己的收尾动作，
      * 直接 popViewController 容易把它留在半初始化状态 —— 这很可能就是「滑完就锁死」的真凶。 */
     UIViewController *top = n.topViewController;
-    BOOL hostBack = NO;
-    if ([top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
+    BOOL hostBack = BTBInvokeBackButton(top);
+    if (!hostBack && [top respondsToSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:")]) {
         hostBack = YES;
         [top performSelector:NSSelectorFromString(@"navigationViewDidClickBackButton:") withObject:nil];
-    } else if ([top respondsToSelector:NSSelectorFromString(@"onBack")]) {
+        BTBLogAlways(@"[my] 右滑 → 走 navigationViewDidClickBackButton:（%@）", NSStringFromClass([top class]));
+    }
+    if (!hostBack && [top respondsToSelector:NSSelectorFromString(@"onBack")]) {
         hostBack = YES;
         [top performSelector:NSSelectorFromString(@"onBack") withObject:nil];
+        BTBLogAlways(@"[my] 右滑 → 走 onBack（%@）", NSStringFromClass([top class]));
     }
     self.pendingDepth = (NSInteger)n.viewControllers.count;
     self.pendingNav = n;
     if (hostBack) {
-        BTBLogAlways(@"[my] 右滑 → 走宿主返回（%@，dx=%.0f vx=%.0f 栈深=%lu）",
-                     NSStringFromClass([top class]), t.x, v.x, (unsigned long)self.pendingDepth);
+        BTBLogAlways(@"[my] 右滑 → 走宿主返回（栈深=%lu dx=%.0f vx=%.0f）",
+                     (unsigned long)self.pendingDepth, t.x, v.x);
         [self performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
     } else {
         BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
@@ -699,14 +738,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 static char kBTBEdgeBackKey;
 static char kBTBEdgePanKey;
 
-/* 把页面里的滚动/翻页 pan 绑成「等左缘手势先失败」。
- * 关键：从屏幕左缘横向拖时，如果先被页面自己的横向翻页（个人主页的分页容器）吃掉，
- * 手势半途被打断、宿主分页停在半截 —— 用户看到的就是「滑一半没成，然后什么都动不了」。 */
-static void BTBBindEdgePan(UINavigationController *nav, UIGestureRecognizer *edge) {
-    if (!nav || !edge) return;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:nav.view];
+static UIGestureRecognizer *gBTBEdgeGesture = nil;      /* 全局左缘手势（装在 window 上） */
+static BTBEdgeBackHandler *gBTBEdgeHandler = nil;
+
+/* 把页面里的滚动/翻页 pan 绑成「等左缘手势先失败」，
+ * 否则左缘横拖会被页面自己的横向翻页吃掉，拖一半松手宿主就停在半截。 */
+static void BTBBindEdgePan(UIGestureRecognizer *edge) {
+    if (!edge) return;
+    UIWindow *w = [UIApplication sharedApplication].keyWindow;
+    if (!w) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
     int guard = 0;
-    while (stack.count && guard++ < 800) {
+    while (stack.count && guard++ < 1500) {
         UIView *v = [stack lastObject];
         [stack removeLastObject];
         if ([v isKindOfClass:[UIScrollView class]]) {
@@ -717,11 +760,9 @@ static void BTBBindEdgePan(UINavigationController *nav, UIGestureRecognizer *edg
     }
 }
 
-static void BTBInstallEdgeBack(UINavigationController *nav) {
-    if (!nav || !nav.view) return;
-    if (objc_getAssociatedObject(nav, &kBTBEdgeBackKey)) return;
+static void BTBInstallEdgeBackGlobal(UIWindow *window) {
+    if (!window || gBTBEdgeGesture) return;
     BTBEdgeBackHandler *h = [[BTBEdgeBackHandler alloc] init];
-    h.nav = nav;
     UIScreenEdgePanGestureRecognizer *p =
         [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:h action:@selector(handleEdgePan:)];
     p.edges = UIRectEdgeLeft;
@@ -729,15 +770,25 @@ static void BTBInstallEdgeBack(UINavigationController *nav) {
     p.maximumNumberOfTouches = 1;
     p.cancelsTouchesInView = NO;
     p.delaysTouchesBegan = NO;
-    [nav.view addGestureRecognizer:p];
-    objc_setAssociatedObject(nav, &kBTBEdgeBackKey, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(nav, &kBTBEdgePanKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    BTBBindEdgePan(nav, p);
+    [window addGestureRecognizer:p];
+    gBTBEdgeHandler = h;
+    gBTBEdgeGesture = p;
+    BTBLogAlways(@"[my] 右滑：左缘手势已装到 window（%@ %.0fx%.0f）",
+                 NSStringFromClass([window class]), window.bounds.size.width, window.bounds.size.height);
+    BTBBindEdgePan(p);
+}
 
+static void BTBInstallEdgeBack(UINavigationController *nav) {
+    if (!nav) return;
+    if (!gBTBEdgeGesture) {
+        UIWindow *w = nav.view.window;
+        if (!w) w = [UIApplication sharedApplication].keyWindow;
+        if (w) BTBInstallEdgeBackGlobal(w);
+    }
     UIGestureRecognizer *sys = nav.interactivePopGestureRecognizer;
     if (sys && sys.enabled) {
-        sys.enabled = NO;   /* 系统那套会留下半截交互式过渡，关掉 */
-        BTBLogAlways(@"[my] 右滑：已关掉系统 interactivePop，改自建「滑完才 pop」手势（%@）",
+        sys.enabled = NO;
+        BTBLogAlways(@"[my] 右滑：关掉 %@ 的系统 interactivePop（它中途取消会锁死整条栈）",
                      NSStringFromClass([nav class]));
     }
 }
@@ -842,10 +893,14 @@ static void BTBMyDedupeLabels(UIView *root) {
         for (UIView *k in kept) {
             NSString *kt = BTBMyTextOfView(k);
             if (!kt.length || ![kt isEqualToString:t]) continue;
+            /* 判重复的两条路，命中任一即算：
+             * ① 同一个父容器里的同文案（宿主最爱这么干：往按钮容器里再 add 一个标签）
+             * ② 位置重叠 ≥ 较小者 30%（两层字只错半个字，交集往往不到 60%，1.7.7/1.7.9 就是被阈值卡住的） */
             CGRect kf = [k convertRect:k.bounds toView:root];
-            if (!CGRectIntersectsRect(kf, f)) continue;
-            CGFloat iw = CGRectIntersection(kf, f).size.width;
-            if (iw < MIN(kf.size.width, f.size.width) * 0.6) continue;
+            BOOL sameParent = (k.superview && k.superview == v.superview);
+            BOOL overlap = CGRectIntersectsRect(kf, f) &&
+                           CGRectIntersection(kf, f).size.width >= MIN(kf.size.width, f.size.width) * 0.3;
+            if (!sameParent && !overlap) continue;
             same = k;
             break;
         }
@@ -1011,7 +1066,7 @@ static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid) {
         NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
         NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
         id obj = [c alloc], a1 = u;
-        NSInteger sex = 0, type = (kind == BTBMyStatFans) ? 1 : 0;
+        NSInteger sex = 0, type = (kind == BTBMyStatFans) ? 0 : 1;   /* 实测：type=1 是「我关注的人」，type=0 是「我的粉丝」 */
         inv.target = obj; inv.selector = sel;
         [inv setArgument:&a1 atIndex:2];
         [inv setArgument:&sex atIndex:3];
@@ -1573,8 +1628,8 @@ static void btb_uv_didMove_imp(id self, SEL _cmd) {
         p = p.superview;
     }
     if (!nav) return;
-    UIGestureRecognizer *edge = objc_getAssociatedObject(nav, &kBTBEdgePanKey);
-    if (edge) BTBBindEdgePan(nav, edge);
+    (void)nav;
+    if (gBTBEdgeGesture) BTBBindEdgePan(gBTBEdgeGesture);
 }
 
 /* 任何页面出现 → 给它的 nav 装自建右滑手势（宿主的帖子页/个人主页都走这条路） */
@@ -1584,6 +1639,9 @@ static void btb_uv_didMove_imp(id self, SEL _cmd) {
 
 static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
     [(UIViewController *)self btb_edge_viewDidAppear:animated];   /* 替换选择子 = 原实现 */
+    UIWindow *w = ((UIViewController *)self).view.window;
+    if (!w) w = [UIApplication sharedApplication].keyWindow;
+    if (w) BTBInstallEdgeBackGlobal(w);
     UINavigationController *nav = [(UIViewController *)self navigationController];
     if (nav && nav.viewControllers.count > 1) BTBInstallEdgeBack(nav);
 }

@@ -101,3 +101,26 @@
 6. 载入时额外 `NSLog(@"[BaiduTBad] v… loaded … log=…")`，抓 syslog / Console 也能定位。
 
 产物：`BaiduTBad_1.2.1_RootHide.deb`（49,108 字节）。
+
+## 1.2.2 (2026-12-31)
+
+**1.2.1 仍然崩，崩溃栈说明真正的原因**：栈里是
+`btb_tab_layout → TBClient(+0x1baa06c) → btb_tab_layout → …` 交替，顶在 `objc_getAssociatedObject`。
+交替说明「我们的钩子调用原实现 → 原实现内部又触发一次布局 → 又进钩子」，而 1.2.1 把
+
+```objc
+if (orig) orig(self, _cmd);      // ← 原实现内部再触发布局，会重新进到这里
+if (gBTBTabDepth > 0) return;    // ← 深度到这才置位，已经晚了
+```
+
+深度置位放在了**调用原实现之后**，所以重入时 depth 还是 0，原实现又被调一遍 → 无限递归。
+
+### 修法
+
+- 深度计数改到**调用原实现之前**置位；重入时**连原实现一起跳过**，彻底断链（tab 与 personal 两个模块都改）。
+- 新增**延时复查**：`viewDidAppear:` 时启动 0.35s 间隔、最多 4 次的 NSTimer，在 layout 过程之外再应用一次改造，
+  这样即使 layout 钩子里那次被跳过，最终 UI 仍会被改到（同时避免在 layout 里跟宿主互相触发）。
+- 日志增加系统日志镜像：前 120 条除写文件外再 `NSLog("[BaiduTBad] …")`，
+  文件取不到时可用 `log show --predicate 'eventMessage CONTAINS "BaiduTBad"'` 看。
+
+产物：`BaiduTBad_1.2.2_RootHide.deb`（50,632 字节）。1.2.1 归入 `archive/`。

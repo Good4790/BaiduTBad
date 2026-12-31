@@ -338,37 +338,49 @@ static UIView *BTBPPRootOf(id self) {
     return nil;
 }
 
-/* 重入保护：我们改 frame 会再次触发 layout，不拦住就会像 1.2.0 那样把栈撑爆 */
-static void BTBPPRun(id self, UIView *root) {
-    if (gBTBPPDepth > 0) return;
-    if (!BTBSlimPersonal) return;
-    gBTBPPDepth++;
+/*
+ * 重入保护：我们改 frame 会再次触发 layout。
+ * 深度必须在「调用原实现之前」置位，否则宿主实现内部再触发一次布局时又会进到这里，
+ * 形成 原实现→钩子→原实现 的无限递归（1.2.0/1.2.1 的崩溃就是这么来的）。
+ */
+static void btb_pp_layout(id self, SEL _cmd) {
+    if (gBTBPPDepth > 0) return;      /* 重入：连原实现一起跳过 */
+    gBTBPPDepth = 1;
     @try {
-        BTBPPApply(self, root);
+        IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPLayoutOrigKey);
+        if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+        if (BTBSlimPersonal) BTBPPApply(self, BTBPPRootOf(self));
     } @catch (NSException *e) {
         BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
     }
-    gBTBPPDepth--;
-}
-
-static void btb_pp_layout(id self, SEL _cmd) {
-    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPLayoutOrigKey);
-    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-    BTBPPRun(self, BTBPPRootOf(self));
+    gBTBPPDepth = 0;
 }
 
 static void btb_pp_appear(id self, SEL _cmd, BOOL animated) {
-    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPAppearOrigKey);
-    if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
-    BTBPPRun(self, BTBPPRootOf(self));
+    if (gBTBPPDepth > 0) return;
+    gBTBPPDepth = 1;
+    @try {
+        IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPAppearOrigKey);
+        if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
+        if (BTBSlimPersonal) BTBPPApply(self, BTBPPRootOf(self));
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
+    }
+    gBTBPPDepth = 0;
 }
 
 static void btb_pp_sublayout(id self, SEL _cmd) {
-    IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPSubLayoutOrigKey);
-    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-    if (gBTBPPDepth > 0 || !BTBSlimPersonal) return;
+    if (gBTBPPDepth > 0) return;
     if (![self isKindOfClass:[UIView class]]) return;
-    BTBPPRun(self, (UIView *)self);
+    gBTBPPDepth = 1;
+    @try {
+        IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPSubLayoutOrigKey);
+        if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+        if (BTBSlimPersonal) BTBPPApply(self, (UIView *)self);
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
+    }
+    gBTBPPDepth = 0;
 }
 
 static BOOL BTBPPWantedClass(Class c) {

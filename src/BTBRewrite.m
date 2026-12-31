@@ -130,6 +130,13 @@ static void BTBWriteLog(NSString *line) {
     @synchronized ([BTBRewriteMarker class]) {
         BTBWriteFD(gBTBLogFD, d);
         BTBWriteFD(gBTBMirrorFD, d);
+        /* 文件可能因为沙盒/崩溃来不及取：前 120 条同时打系统日志，
+           用户 `log show --predicate 'eventMessage CONTAINS "BaiduTBad"'` 就能看到 */
+        static int nsBudget = 120;
+        if (nsBudget > 0) {
+            nsBudget--;
+            NSLog(@"[BaiduTBad] %@", line);
+        }
     }
 }
 

@@ -226,6 +226,41 @@ static void BTBTabVisualApply(UIView *root) {
     }
 }
 
+#pragma mark - 延时复查（脱离 layout 过程再改一次，避免与宿主布局互相触发）
+
+static char kBTBTabTimerKey;
+
+@interface BTBTabRecheck : NSObject
+@property (nonatomic, weak) UIViewController *host;
+@property (nonatomic, assign) NSInteger ticks;
+@end
+
+@implementation BTBTabRecheck
+- (void)tick:(NSTimer *)t {
+    self.ticks += 1;
+    UIViewController *h = self.host;
+    if (!h || self.ticks > 4) { [t invalidate]; return; }
+    if (gBTBTabDepth > 0) return;
+    gBTBTabDepth = 1;
+    @try {
+        BTBTabApply(h);
+        BTBTabVisualApply(h.view);
+    } @catch (NSException *e) {}
+    gBTBTabDepth = 0;
+}
+@end
+
+static void BTBTabScheduleRecheck(UIViewController *host) {
+    if (!host) return;
+    if (objc_getAssociatedObject(host, &kBTBTabTimerKey)) return;
+    BTBTabRecheck *rc = [[BTBTabRecheck alloc] init];
+    rc.host = host;
+    rc.ticks = 0;
+    NSTimer *tm = [NSTimer scheduledTimerWithTimeInterval:0.35 target:rc
+                                                  selector:@selector(tick:) userInfo:nil repeats:YES];
+    objc_setAssociatedObject(host, &kBTBTabTimerKey, tm, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 #pragma mark - 钩子
 
 static IMP BTBTabOrigIMP(Class c, char *key) {
@@ -252,44 +287,46 @@ static BOOL BTBTabPassAllowed(id host) {
     return YES;
 }
 
-static void btb_tab_layout(id self, SEL _cmd) {
-    IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabLayoutOrigKey);
-    if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-    if (gBTBTabDepth > 0) return;              /* 重入：只跑原实现，不再改造 */
-    if (!BTBHideVideoTab) return;
-    if (!BTBTabPassAllowed(self)) return;
 
-    gBTBTabDepth++;
+
+static void btb_tab_layout(id self, SEL _cmd) {
+    /* 关键：深度必须在「调用原实现之前」置位。
+       1.2.1 把它放在原实现之后，宿主 viewDidLayoutSubviews 内部再触发一次布局时
+       会重新进到这里，此时 depth 仍是 0 → 原实现→钩子→原实现…无限递归，栈撑爆（崩溃日志已见）。 */
+    if (gBTBTabDepth > 0) return;      /* 重入：连原实现一起跳过，彻底断链 */
+    gBTBTabDepth = 1;
     @try {
-        if ([self isKindOfClass:[UIViewController class]]) {
-            BTBTabApply(self);
-            BTBTabVisualApply(((UIViewController *)self).view);
-        } else if ([self isKindOfClass:[UIView class]]) {
-            BTBTabVisualApply((UIView *)self);
+        IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabLayoutOrigKey);
+        if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
+        if (BTBHideVideoTab && BTBTabPassAllowed(self)) {
+            if ([self isKindOfClass:[UIViewController class]]) {
+                BTBTabApply(self);
+                BTBTabVisualApply(((UIViewController *)self).view);
+            } else if ([self isKindOfClass:[UIView class]]) {
+                BTBTabVisualApply((UIView *)self);
+            }
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[tab] 改造异常：%@", e.reason);
     }
-    gBTBTabDepth--;
+    gBTBTabDepth = 0;
 }
 
 static void btb_tab_appear(id self, SEL _cmd, BOOL animated) {
-    IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabAppearOrigKey);
-    if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
     if (gBTBTabDepth > 0) return;
-    if (!BTBHideVideoTab) return;
-    if (!BTBTabPassAllowed(self)) return;
-
-    gBTBTabDepth++;
+    gBTBTabDepth = 1;
     @try {
-        if ([self isKindOfClass:[UIViewController class]]) {
+        IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabAppearOrigKey);
+        if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
+        if (BTBHideVideoTab && [self isKindOfClass:[UIViewController class]]) {
             BTBTabApply(self);
             BTBTabVisualApply(((UIViewController *)self).view);
+            BTBTabScheduleRecheck(self);
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[tab] 改造异常：%@", e.reason);
     }
-    gBTBTabDepth--;
+    gBTBTabDepth = 0;
 }
 
 static BOOL BTBTabWantedClass(Class c) {

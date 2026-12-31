@@ -670,6 +670,21 @@ static BOOL __attribute__((unused)) BTBInvokeBackButton(UIViewController *top) {
     }
 }
 
+static BOOL BTBMyBool(id obj, NSString *key) {
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if (!obj || ![obj respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (!sig || sig.methodReturnLength != sizeof(BOOL)) return NO;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = obj; inv.selector = sel;
+        [inv invoke];
+        BOOL v = NO;
+        [inv getReturnValue:&v];
+        return v;
+    } @catch (NSException *e) { return NO; }
+}
+
 static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
     if (!n) { BTBLogAlways(@"[nav] %@：空", tag); return; }
     NSMutableArray *names = [NSMutableArray array];
@@ -690,6 +705,9 @@ static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
     if (n.transitionCoordinator) return;
     BTBLogAlways(@"[my] 右滑：宿主返回没生效，兜底 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
     BTBMyLogNav(n, @"兜底前");
+    BTBLogAlways(@"[my] 右滑：宿主状态 isPushing=%d isPopping=%d isPopAnimating=%d transition=%d",
+                 (int)BTBMyBool(n, @"isPushing"), (int)BTBMyBool(n, @"isPopping"),
+                 (int)BTBMyBool(n, @"isPopAnimating"), n.transitionCoordinator != nil);
     @try {
         id popped = [n popViewControllerAnimated:YES];
         BTBLogAlways(@"[my] 右滑：pop 返回 %@，栈深=%lu",
@@ -875,13 +893,46 @@ static void BTBInstallEdgeBackGlobal(UIWindow *window) {
     gBTBEdgePan2 = p2;
     gBTBEdgeHandler = h;
     gBTBEdgeGesture = p;
-    BTBLogAlways(@"[my] 右滑：左缘手势已装到 %@（%.0fx%.0f）",
+    BTBLogAlways(@"[my] 右滑：自建左缘手势已装到 %@（%.0fx%.0f）",
                  NSStringFromClass([host class]), host.bounds.size.width, host.bounds.size.height);
     BTBBindEdgePan(p);
 }
 
+/* 宿主 TBCNavigationController 自带一整套全屏返回手势（fullscreenPopGestureRecognizer /
+ * handlePopGesture: / checkIfTopControllerSupportSlideBack / configPopGesture / resumePopGesture），
+ * 而且它重写过 popViewControllerAnimated:（我们直接调会返回 nil、栈不动）。
+ * 所以：只要这摞栈自带全屏返回手势，就把我们自己的两个手势关掉、把宿主的手势恢复，交给宿主自己做。
+ * 我们的手势只在宿主没这套实现时才上场。 */
+static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
+    if (!nav) return NO;
+    SEL sel = NSSelectorFromString(@"fullscreenPopGestureRecognizer");
+    if (![nav respondsToSelector:sel]) return NO;
+    UIGestureRecognizer *host = nil;
+    @try { host = [nav performSelector:sel]; } @catch (NSException *e) { return NO; }
+    if (![host isKindOfClass:[UIGestureRecognizer class]]) return NO;
+
+    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = NO;
+    if (gBTBEdgePan2) gBTBEdgePan2.enabled = NO;
+    host.enabled = YES;
+    @try {
+        if ([nav respondsToSelector:NSSelectorFromString(@"configPopGesture")])
+            [nav performSelector:NSSelectorFromString(@"configPopGesture")];
+        if ([nav respondsToSelector:NSSelectorFromString(@"resumePopGesture")])
+            [nav performSelector:NSSelectorFromString(@"resumePopGesture")];
+    } @catch (NSException *e) { }
+    static __unsafe_unretained UINavigationController *sLogged = nil;
+    if (sLogged != nav) {
+        sLogged = nav;
+        BTBLogAlways(@"[my] 右滑：宿主自带全屏返回手势 %@（enabled=%d view=%@）→ 我们的手势让位，交回宿主",
+                     NSStringFromClass([host class]), host.enabled,
+                     host.view ? NSStringFromClass([host.view class]) : @"nil");
+    }
+    return YES;
+}
+
 static void BTBInstallEdgeBack(UINavigationController *nav) {
     if (!nav) return;
+    if (BTBHandOverToHostGesture(nav)) return;
     if (gBTBEdgeGesture && nav.view.window && gBTBEdgeGesture.view != nav.view) {
         UIView *old = gBTBEdgeGesture.view;
         if (old) {
@@ -899,6 +950,8 @@ static void BTBInstallEdgeBack(UINavigationController *nav) {
         if (!w) w = [UIApplication sharedApplication].keyWindow;
         if (w) BTBInstallEdgeBackGlobal(w);
     }
+    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = YES;
+    if (gBTBEdgePan2) gBTBEdgePan2.enabled = YES;
     UIGestureRecognizer *sys = nav.interactivePopGestureRecognizer;
     if (sys && sys.enabled) {
         sys.enabled = NO;

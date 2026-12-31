@@ -926,6 +926,33 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
 
+## 1.8.5
+
+**1.8.4 日志的结论**
+
+```
+[nav] 手势开始：TBCNavigationController 栈=[TBCTabBarController,TBCRebornPersonalTabController] 在窗口=1 栈顶在窗口=1
+[my] 右滑：pop 返回 nil，栈深=2
+[my] 右滑：pop 无效，强制回根页（2 → 1）   ← setViewControllers 生效，但容器没做自己的收尾
+```
+
+栈是对的、页面也在窗口里，可是 **`popViewControllerAnimated:` 直接返回 `nil`** —— 这是宿主自己重写过的
+`TBCNavigationController`：它有 `popViewControllerAnimated:isPopping:`、`isPopping`、`isPopAnimating`、
+`customInteractiveTransition`，并且**本来就自带一套全屏返回手势**：
+`fullscreenPopGestureRecognizer` / `handlePopGesture:` / `checkIfTopControllerSupportSlideBack` / `configPopGesture` / `resumePopGesture`。
+换句话说：**贴吧原本就有右滑返回，是我们自建的边缘手势抢了触摸、又因为宿主拒绝 pop 而“卡住”**。
+强制 `setViewControllers` 回根只是把栈改了，容器没走自己的销毁流程，画面留成僵尸 —— 就是这一版最后那次「锁死」。
+
+**改法（1.8.5 交回宿主）**
+
+- 新增 `BTBHandOverToHostGesture(nav)`：只要这摞栈 responds to `fullscreenPopGestureRecognizer`，
+  就 **把我们自己的两个手势 `enabled=NO`**，把宿主手势 `enabled=YES` 并调 `configPopGesture` / `resumePopGesture`，
+  然后直接 return —— 不再自建 pop、不再调 `popViewControllerAnimated:`、不再强制回根。
+- 只有宿主没有这套实现的栈，才启用我们自建的手势（原逻辑保留作兜底）。
+- 日志新增：`[my] 右滑：宿主自带全屏返回手势 … → 我们的手势让位，交回宿主`，
+  以及 pop 前的 `isPushing / isPopping / isPopAnimating / transition` 状态。
+
+
 ## 1.8.4
 
 **1.8.3 真机日志的结论**

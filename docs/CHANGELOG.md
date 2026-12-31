@@ -926,6 +926,28 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 
 产物：`BaiduTBad_1.7.9_RootHide.deb`。
 
+## 1.8.6
+
+**1.8.5 真机结论：让位给宿主手势是错的**
+
+日志出现 `宿主自带全屏返回手势 UIPanGestureRecognizer（enabled=1）→ 我们的手势让位`，
+随后再没有任何手势日志；第二、三次会话里那条宿主手势变成 `enabled=0`（宿主自己因为「这页不支持滑动返回」关掉了它），
+于是两边都不管 —— 右滑彻底没反应。你的描述更关键：**「只要一次没有果断右滑退出，欲情故纵就锁死」**，
+这正是宿主的**交互式转场**特征：滑一半松手被取消，导航栈留在中间态（`isPopping` / `isPopAnimating` 卡住），
+之后 `popViewControllerAnimated:` 全部返回 nil（1.8.4 日志已实测 `pop 返回 nil，栈深=2`），页面能上下滑但退不出去。
+
+**改法（从根上避开这个中间态）**
+
+1. **关掉宿主那条交互式返回手势**（`host.enabled = NO` + 调它的 `disablePopGesture`，且不再调
+   `configPopGesture`/`resumePopGesture`，否则又会被打开），由我们的边缘手势接管，只做**非交互 pop**：
+   松手即整页滑走，不存在“取消一半”的中间态。
+2. **新增 `BTBMyUnstickNavState`**：把 `isPopping` / `isPopAnimating` 清回 NO、`customInteractiveTransition` 置 nil，
+   再调 `resumePopGesture` / `updateSlideBackState`。触发点三个：页面出现时、pop 前、以及一个 **1.5s 心跳看门狗**。
+3. **pop 三级兜底**：`popViewControllerAnimated:` → 清标志后重试两参数版 `popViewControllerAnimated:isPopping:` →
+   仍不动则走宿主自己的 `popToRootViewControllerAnimated:`（不再用会把画面留成僵尸的 `setViewControllers:`）。
+4. 新增 `[my] 右滑解卡（…）` 日志，能直接看到是不是被取消的交互式转场卡住。
+
+
 ## 1.8.5
 
 **1.8.4 日志的结论**

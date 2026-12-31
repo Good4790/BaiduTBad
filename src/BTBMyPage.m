@@ -685,6 +685,47 @@ static BOOL BTBMyBool(id obj, NSString *key) {
     } @catch (NSException *e) { return NO; }
 }
 
+static void BTBMySetBool(id obj, NSString *key, BOOL v) {
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if (!obj || ![obj respondsToSelector:sel]) return;
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments < 3) return;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = obj; inv.selector = sel;
+        [inv setArgument:&v atIndex:2];
+        [inv invoke];
+    } @catch (NSException *e) { }
+}
+
+/* 宿主的「全屏返回」是交互式转场：滑一半松手被取消后，它会把自己锁在
+ * isPopping=YES / isPopAnimating=YES（或 customInteractiveTransition 不收尾）的状态里，
+ * 之后 popViewControllerAnimated: 全部返回 nil —— 表现就是「欲情故纵一次就再也退不出去，
+ * 但上下还能滑」。这里把这些残留标志清掉并让宿主重新评估滑动返回。 */
+static BOOL BTBMyUnstickNavState(UINavigationController *n, NSString *why) {
+    if (!n) return NO;
+    BOOL popping = BTBMyBool(n, @"isPopping");
+    BOOL animating = BTBMyBool(n, @"isPopAnimating");
+    BOOL busy = (n.transitionCoordinator != nil) || BTBMyBool(n, @"isPushing");
+    if (busy) return NO;                       /* 真在转场就别动 */
+    if (!popping && !animating) return NO;
+    BTBMySetBool(n, @"setIsPopping:", NO);
+    BTBMySetBool(n, @"setIsPopAnimating:", NO);
+    @try { if ([n respondsToSelector:NSSelectorFromString(@"setCustomInteractiveTransition:")])
+        [n performSelector:NSSelectorFromString(@"setCustomInteractiveTransition:") withObject:nil]; } @catch (NSException *e) { }
+    @try {
+        if ([n respondsToSelector:NSSelectorFromString(@"resumePopGesture")])
+            [n performSelector:NSSelectorFromString(@"resumePopGesture")];
+        if ([n respondsToSelector:NSSelectorFromString(@"updateSlideBackState")])
+            [n performSelector:NSSelectorFromString(@"updateSlideBackState")];
+        if ([n respondsToSelector:NSSelectorFromString(@"configPopGesture")])
+            [n performSelector:NSSelectorFromString(@"configPopGesture")];
+    } @catch (NSException *e) { }
+    BTBLogAlways(@"[my] 右滑解卡（%@）：清掉 isPopping=%d isPopAnimating=%d 并让宿主重新评估滑动返回",
+                 why, (int)popping, (int)animating);
+    return YES;
+}
+
 static void BTBMyLogNav(UINavigationController *n, NSString *tag) {
     if (!n) { BTBLogAlways(@"[nav] %@：空", tag); return; }
     NSMutableArray *names = [NSMutableArray array];
@@ -833,8 +874,33 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         BTBLogAlways(@"[my] 右滑 → 非交互 pop（dx=%.0f vx=%.0f 栈深=%lu）",
                      t.x, v.x, (unsigned long)self.pendingDepth);
         BTBMyLogNav(n, @"pop 前");
+        BTBMyUnstickNavState(n, @"pop 前");
         @try {
-            [n popViewControllerAnimated:YES];
+            id popped = [n popViewControllerAnimated:YES];
+            if (!popped) {
+                BTBLogAlways(@"[my] 右滑：pop 返回 nil，清标志后重试（isPopping=%d isPopAnimating=%d）",
+                             (int)BTBMyBool(n, @"isPopping"), (int)BTBMyBool(n, @"isPopAnimating"));
+                BTBMySetBool(n, @"setIsPopping:", NO);
+                BTBMySetBool(n, @"setIsPopAnimating:", NO);
+                if ([n respondsToSelector:NSSelectorFromString(@"popViewControllerAnimated:isPopping:")]) {
+                    NSMethodSignature *sig = [n methodSignatureForSelector:NSSelectorFromString(@"popViewControllerAnimated:isPopping:")];
+                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                    inv.target = n; inv.selector = NSSelectorFromString(@"popViewControllerAnimated:isPopping:");
+                    BOOL a1 = YES, a2 = NO;
+                    [inv setArgument:&a1 atIndex:2];
+                    [inv setArgument:&a2 atIndex:3];
+                    [inv invoke];
+                    void *r = NULL; [inv getReturnValue:&r];
+                    popped = (__bridge id)r;
+                    BTBLogAlways(@"[my] 右滑：两参数 pop 返回 %@（栈深=%lu）",
+                                 popped ? NSStringFromClass([popped class]) : @"nil", (unsigned long)n.viewControllers.count);
+                }
+                if (!popped && n.viewControllers.count > 1) {
+                    BTBLogAlways(@"[my] 右滑：还在栈里，走宿主 popToRootViewControllerAnimated:");
+                    @try { [n popToRootViewControllerAnimated:NO]; } @catch (NSException *e) { }
+                    BTBLogAlways(@"[my] 右滑：popToRoot 后栈深=%lu", (unsigned long)n.viewControllers.count);
+                }
+            }
             BTBLogAlways(@"[my] 右滑：pop 调用已返回");
         } @catch (NSException *e) {
             BTBLogAlways(@"[my] 右滑：pop 抛异常 %@ %@", e.name, e.reason);
@@ -911,21 +977,27 @@ static BOOL BTBHandOverToHostGesture(UINavigationController *nav) {
     @try { host = [nav performSelector:sel]; } @catch (NSException *e) { return NO; }
     if (![host isKindOfClass:[UIGestureRecognizer class]]) return NO;
 
-    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = NO;
-    if (gBTBEdgePan2) gBTBEdgePan2.enabled = NO;
-    host.enabled = YES;
+    /* 宿主自己会因为「这一页不支持滑动返回」把它的手势 enabled=0（实测 TBCRebornPersonalTabController 就是这样），
+     * 那种情况必须由我们上场，否则两边都没人管，右滑彻底没反应。 */
+    /* 关键取舍：宿主的全屏返回是**交互式转场**，手指滑一半松手被取消后，
+     * 它会把导航栈留在 isPopping=YES 之类的中间态 —— 之后 pop 全部返回 nil，
+     * 页面「能上下滑、退不出去」，只能杀进程（真机实测就是这样）。
+     * 所以把宿主这个手势关掉，改由我们的边缘手势 + 非交互 pop：
+     * 我们的手势只会「松手即整页滑走」，不会产生取消一半的中间态，从根上没有这个坑。 */
+    host.enabled = NO;
+    if (gBTBEdgeGesture) gBTBEdgeGesture.enabled = YES;
+    if (gBTBEdgePan2) gBTBEdgePan2.enabled = YES;
     @try {
-        if ([nav respondsToSelector:NSSelectorFromString(@"configPopGesture")])
-            [nav performSelector:NSSelectorFromString(@"configPopGesture")];
-        if ([nav respondsToSelector:NSSelectorFromString(@"resumePopGesture")])
-            [nav performSelector:NSSelectorFromString(@"resumePopGesture")];
+        /* 只关不开：configPopGesture / resumePopGesture 会把它重新打开 */
+        if ([nav respondsToSelector:NSSelectorFromString(@"disablePopGesture")])
+            [nav performSelector:NSSelectorFromString(@"disablePopGesture")];
     } @catch (NSException *e) { }
+    host.enabled = NO;
     static __unsafe_unretained UINavigationController *sLogged = nil;
     if (sLogged != nav) {
         sLogged = nav;
-        BTBLogAlways(@"[my] 右滑：宿主自带全屏返回手势 %@（enabled=%d view=%@）→ 我们的手势让位，交回宿主",
-                     NSStringFromClass([host class]), host.enabled,
-                     host.view ? NSStringFromClass([host.view class]) : @"nil");
+        BTBLogAlways(@"[my] 右滑：关掉宿主交互式返回手势 %@（它滑一半取消会锁死导航栈），改由我们的边缘手势 + 非交互 pop",
+                     NSStringFromClass([host class]));
     }
     return YES;
 }
@@ -1836,7 +1908,10 @@ static void btb_edge_appear_imp(id self, SEL _cmd, BOOL animated) {
     if (!w) w = [UIApplication sharedApplication].keyWindow;
     if (w) BTBInstallEdgeBackGlobal(w);
     UINavigationController *nav = [(UIViewController *)self navigationController];
-    if (nav && nav.viewControllers.count > 1) BTBInstallEdgeBack(nav);
+    if (nav && nav.viewControllers.count > 1) {
+        BTBMyUnstickNavState(nav, @"页面出现");
+        BTBInstallEdgeBack(nav);
+    }
 }
 
 /* 关注/粉丝页去重（宿主会在 cell 刷新时再 add 一个同文案标签，字就叠在一起） */
@@ -2018,6 +2093,18 @@ static void BTBMyDumpTree(UIView *root, NSString *tag, int maxNodes) {
 }
 @end
 
+@interface BTBMyNavWatchdog : NSObject
+@end
+@implementation BTBMyNavWatchdog
+- (void)tick:(NSTimer *)t {
+    UIViewController *top = BTBTopMostVC();
+    UINavigationController *n = top.navigationController;
+    if (!n && [top isKindOfClass:[UINavigationController class]]) n = (UINavigationController *)top;
+    if (!n || n.viewControllers.count < 2) return;
+    BTBMyUnstickNavState(n, @"心跳");
+}
+@end
+
 static void btb_uncaught_handler(NSException *e) {
     @try {
         BTBLogAlways(@"[crash] 未捕获异常 %@：%@\n%@",
@@ -2029,6 +2116,17 @@ static void btb_uncaught_handler(NSException *e) {
 
 void BTBInstallMyPageHooks(void) {
     NSSetUncaughtExceptionHandler(&btb_uncaught_handler);
+    {
+        static BTBMyNavWatchdog *wd = nil;
+        static NSTimer *timer = nil;
+        if (!wd) {
+            wd = [[BTBMyNavWatchdog alloc] init];
+            timer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:wd
+                                                   selector:@selector(tick:)
+                                                   userInfo:nil repeats:YES];
+            BTBLogAlways(@"[my] 右滑：卡死看门狗已启动（每 1.5s 体检一次导航栈残留标志）");
+        }
+    }
     BTBMyInstallCountHooks();
     {
         Class fc = NSClassFromString(@"TBCFollowContainer");

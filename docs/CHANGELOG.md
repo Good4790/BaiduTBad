@@ -344,3 +344,27 @@ TBCTabBar
 2. 挪完中心后对该按钮 `setNeedsLayout` + `layoutIfNeeded`，让 `UITabBarButton` 自己把图标/文字重新居中。
 
 产物：`BaiduTBad_1.2.9_RootHide.deb`。1.2.8 归入 `archive/`。
+
+## 1.3.0 (2026-12-31) —— 红点锚到按钮右上角；点击探针改挂 didSelectItem
+
+### 红点跑到左上角的原因
+
+1.2.9 用的是「红点相对所属按钮中心的偏移 dx」：第一轮算 dx 时按钮还在 UIKit 的 5 槽位置，没问题；
+但**每一轮 `layoutSubviews` UIKit 都会把按钮摆回 5 槽，我们再挪走**，而红点每一轮都是拿"已被挪过"的
+位置重新算 dx —— 偏移被反复累加，红点一轮比一轮靠左，最后爬到按钮左上角。
+
+改法：第一次见到红点时缓存**它相对所属按钮右边沿的间距 gap**（实测 `268 - 298 = -30`），
+之后每轮都用「当前按钮右边沿 + gap」摆放。这样与按钮在哪个槽无关，稳定落在右上角。
+日志：`[tab] 红点跟随（锚定按钮右上角）：消息@240`。
+
+### 为什么「点了不止一次我的」日志里没有记录
+
+之前只有 `-setSelectedIndex:` 一个探针，而用户点击走的是
+`-tabBar:didSelectItem:`（UITabBarController 内部改 `_selectedIndex` ivar，不经过 setter），
+所以除了启动时那一次 `选中 index=0`，点击行为一条都记不到。
+
+本版补上 `-tabBar:didSelectItem:` 探针：每次点击打
+`[tab] 点击底栏项「我的」 items序=4（TBCTabBarController）`，并在 0.9s 后抓一次整窗视图树
+（最多 8 次）。这样即使「我的」页不经过我们那 131 个 Personal/Lego 钩子，也能从视图树里看到它到底是什么。
+
+产物：`BaiduTBad_1.3.0_RootHide.deb`。1.2.9 归入 `archive/`。

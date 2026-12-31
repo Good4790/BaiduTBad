@@ -102,6 +102,7 @@ static char kBTBTabReportKey;
 static BOOL gBTBTabDataLayerEnabled = NO;
 void BTBInstallSelectProbe(void);
 void BTBInstallBarLayoutHook(void);
+void BTBTabInstallTapProbe(void);
 static BOOL gBTBTabDataOffLogged = NO;
 
 /* 每个底栏类首次进入时打一条结构日志：有多少项、每项标题是什么。
@@ -268,6 +269,7 @@ static void BTBTabRedistribute(UIView *bar) {
    洞留在原地，这正是 1.2.5 日志里"移除成功"但界面没排版的原因。 */
 static BOOL gBTBTabItemsForbiddenLogged = NO;
 static BOOL gBTBTabBadgeLogged = NO;
+static char kBTBTabBadgeGapKey;
 
 /* UITabBar 被 UITabBarController 管理时，setItems: 会抛
    "Directly modifying a tab bar managed by a tab bar controller is not allowed."——
@@ -307,14 +309,18 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     }
     if (vis.count < 2) return;
 
+    /* 红点定位改成「锚在所属按钮的右上角」：
+       第一次见到这个红点时，记下它相对按钮右边沿的间距 gap（实测 268 - 298 = -30），
+       之后每轮都用「当前按钮右边沿 + gap」摆放。
+       不能用「相对中心偏移」——按钮每轮都会被 UIKit 摆回 5 槽、而我们再挪走，
+       中心偏移会被反复累加，红点会一轮一轮往左爬，最后爬到左上角。 */
     NSMutableArray *badges = [NSMutableArray array];
-    NSMutableArray *deltas = [NSMutableArray array];
     NSMutableArray *owners = [NSMutableArray array];
+    NSMutableArray *gaps = [NSMutableArray array];
     for (UIView *sv in bar.subviews) {
         if ([NSStringFromClass([sv class]) rangeOfString:@"Badge" options:NSCaseInsensitiveSearch].location == NSNotFound)
             continue;
         if (sv.hidden) continue;
-        /* 找当前（UIKit 原始 5 槽）离它最近的那个可见按钮，记下横向偏移 */
         UIView *best = nil;
         CGFloat bestD = 1e9;
         for (UIView *b in vis) {
@@ -322,9 +328,19 @@ static void BTBTabBarArrangeNow(UIView *bar) {
             if (d < bestD) { bestD = d; best = b; }
         }
         if (!best || bestD > bar.bounds.size.width * 0.25) continue;
+
+        NSNumber *cached = objc_getAssociatedObject(sv, &kBTBTabBadgeGapKey);
+        CGFloat gap;
+        if (!cached) {
+            gap = sv.frame.origin.x - CGRectGetMaxX(best.frame);
+            objc_setAssociatedObject(sv, &kBTBTabBadgeGapKey, @(gap),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            gap = cached.doubleValue;
+        }
         [badges addObject:sv];
-        [deltas addObject:@(sv.center.x - best.center.x)];
         [owners addObject:best];
+        [gaps addObject:@(gap)];
     }
 
     CGFloat barW = bar.bounds.size.width;
@@ -339,18 +355,24 @@ static void BTBTabBarArrangeNow(UIView *bar) {
         [b layoutIfNeeded];
     }
 
+    NSMutableArray *xs = [NSMutableArray array];
     for (NSUInteger i = 0; i < badges.count; i++) {
         UIView *bg = [badges objectAtIndex:i];
         UIView *owner = [owners objectAtIndex:i];
-        CGFloat dx = [[deltas objectAtIndex:i] doubleValue];
-        CGFloat target = owner.center.x + dx;
-        if (fabs(bg.center.x - target) >= 0.5)
-            bg.center = CGPointMake(target, bg.center.y);
+        CGFloat gap = [[gaps objectAtIndex:i] doubleValue];
+        CGFloat x = CGRectGetMaxX(owner.frame) + gap;
+        if (fabs(bg.frame.origin.x - x) >= 0.5) {
+            CGRect f = bg.frame;
+            f.origin.x = x;
+            bg.frame = f;
+        }
+        [xs addObject:[NSString stringWithFormat:@"%@@%.0f", BTBTabLabelIn(owner, 0) ?: @"?", bg.frame.origin.x]];
     }
+
     if (!gBTBTabBadgeLogged && badges.count) {
         gBTBTabBadgeLogged = YES;
-        BTBLogAlways(@"[tab] 红点跟随：%lu 个红点已按所属按钮重定位（按钮中心均分后）",
-                     (unsigned long)badges.count);
+        BTBLogAlways(@"[tab] 红点跟随（锚定按钮右上角）：%@",
+                     [xs componentsJoinedByString:@","]);
     }
 }
 
@@ -608,6 +630,7 @@ void BTBInstallTabHooks(void) {
                  [gBTBTabClasses componentsJoinedByString:@","]);
     BTBInstallSelectProbe();
     BTBInstallBarLayoutHook();
+    BTBTabInstallTapProbe();
 }
 
 #pragma mark - 选中即取证：把「我的」页真实视图树抓出来
@@ -768,4 +791,45 @@ void BTBInstallBarLayoutHook(void) {
     if (!class_addMethod(c, sel, (IMP)btb_tabbar_layout, method_getTypeEncoding(m)))
         method_setImplementation(m, (IMP)btb_tabbar_layout);
     BTBLogAlways(@"[tab] TBCTabBar layoutSubviews 已接管（每次布局后按槽位重排）");
+}
+
+#pragma mark - 点击取证（setSelectedIndex 抓不到点击，必须挂 didSelectItem）
+
+static IMP gOrigDidSelect = NULL;
+static int gBTBProbeDumps = 0;
+
+static void BTBProbeDumpSoon(void) {
+    if (gBTBProbeDumps >= 8) return;
+    gBTBProbeDumps++;
+    [NSTimer scheduledTimerWithTimeInterval:0.9 target:[BTBProbeDumpOnce class]
+                                   selector:@selector(fire:) userInfo:nil repeats:NO];
+}
+
+static void btb_tab_didSelect(id self, SEL _cmd, UITabBar *bar, UITabBarItem *item) {
+    if (gOrigDidSelect) ((void(*)(id, SEL, id, id))gOrigDidSelect)(self, _cmd, bar, item);
+    long idx = -1;
+    NSString *t = nil;
+    @try {
+        NSArray *items = bar.items;
+        if ([items isKindOfClass:[NSArray class]] && [items containsObject:item])
+            idx = (long)[items indexOfObjectIdenticalTo:item];
+        t = item.title;
+    } @catch (NSException *e) {}
+    BTBLogAlways(@"[tab] 点击底栏项「%@」 items序=%ld（%@）", t ?: @"?", idx,
+                 NSStringFromClass([self class]));
+    BTBProbeDumpSoon();
+}
+
+void BTBTabInstallTapProbe(void) {
+    Class c = objc_getClass("TBCTabBarController");
+    if (!c) return;
+    SEL sel = @selector(tabBar:didSelectItem:);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) { BTBLogAlways(@"[tab] 没有 tabBar:didSelectItem:，点击探针未装"); return; }
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)btb_tab_didSelect) return;
+    gOrigDidSelect = cur;
+    if (!class_addMethod(c, sel, (IMP)btb_tab_didSelect, method_getTypeEncoding(m)))
+        method_setImplementation(m, (IMP)btb_tab_didSelect);
+    BTBLogAlways(@"[tab] 点击探针已装（TBCTabBarController tabBar:didSelectItem:）");
 }

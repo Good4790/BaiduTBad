@@ -46,12 +46,14 @@ static NSString *BTBMsgTextOf(UIView *v) {
     if ([v isKindOfClass:[UILabel class]]) return ((UILabel *)v).text;
     if ([v isKindOfClass:[UITextView class]]) return ((UITextView *)v).text;
     if ([v isKindOfClass:[UITextField class]]) return ((UITextField *)v).text;
-    /* 宿主自绘文本控件（TBCRichText / YYLabel 之类）不一定有 .text 属性，KVC 再兜一层 */
-    if ([v respondsToSelector:NSSelectorFromString(@"text")]) {
+    /* 宿主自绘文本控件（TBCRichText / YYLabel 之类）不一定有 .text 属性，KVC 再兜几层 */
+    for (NSString *key in @[ @"text", @"attributedText", @"string", @"title", @"content", @"message" ]) {
+        if (![v respondsToSelector:NSSelectorFromString(key)]) continue;
         id t = nil;
-        @try { t = [v valueForKey:@"text"]; } @catch (NSException *e) { t = nil; }
+        @try { t = [v valueForKey:key]; } @catch (NSException *e) { t = nil; }
         if ([t isKindOfClass:[NSString class]] && [(NSString *)t length]) return t;
         if ([t isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)t length]) return [(NSAttributedString *)t string];
+        if ([t isKindOfClass:[UILabel class]]) return ((UILabel *)t).text;
     }
     if ([v isKindOfClass:[UIButton class]]) {
         UIButton *b = (UIButton *)v;
@@ -86,11 +88,15 @@ static void BTBMsgSweep(UIView *root) {
     int guard = 0;
     NSUInteger hits = 0;
     NSMutableArray *samples = [NSMutableArray array];
+    NSMutableArray *cellClasses = [NSMutableArray array];
     while (queue.count && guard++ < 1500) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
 
         NSString *cn = NSStringFromClass([v class]);
+        if ([cn rangeOfString:@"Cell"].location != NSNotFound && cellClasses.count < 8 && ![cellClasses containsObject:cn]) {
+            [cellClasses addObject:cn];
+        }
         if ([cn rangeOfString:@"FeedHeaderPushNotice"].location != NSNotFound) {
             if (!v.hidden) { v.hidden = YES; v.alpha = 0.0; hits++; }
             continue;
@@ -124,7 +130,8 @@ static void BTBMsgSweep(UIView *root) {
         if (joined.length && ![joined isEqualToString:sLastSamples] && now2 - sLastLog > 4.0) {
             sLastSamples = joined;
             sLastLog = now2;
-            BTBLogAlways(@"[msg] 消息页文本样本：%@", joined);
+            BTBLogAlways(@"[msg] 消息页文本样本：%@｜cell类型：%@", joined,
+                         cellClasses.count ? [cellClasses componentsJoinedByString:@","] : @"(无)");
         }
     }
 }

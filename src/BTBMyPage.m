@@ -164,6 +164,7 @@ static NSDictionary *BTBMyResolveUser(void);
 static NSDictionary *BTBMyResolveCounts(void);
 static void BTBMyCaptureProfileObject(id prof);
 static id BTBMyKVC(id obj, NSString *key);
+static void BTBMyScanContainer(id node, int depth, NSMutableDictionary *out, NSMutableArray *trace);
 static NSArray *BTBMyChildKeys(void);
 static BOOL BTBMyNumFromIvar(id obj, Ivar iv, long long *out);
 static void BTBMyScanNumbers(id obj, int depth, NSMutableDictionary *out, NSMutableArray *trace);
@@ -552,8 +553,9 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
         NSInteger target = -1;
         if (want == 2) {           /* 帖子页：按文案找 */
             for (NSUInteger i = 0; i < titles.count; i++) {
-                if ([[titles objectAtIndex:i] rangeOfString:@"帖子"].location != NSNotFound ||
-                    [[titles objectAtIndex:i] rangeOfString:@"主贴"].location != NSNotFound) { target = (NSInteger)i; break; }
+                NSString *t = [titles objectAtIndex:i];
+                if ([t rangeOfString:@"贴"].location != NSNotFound ||
+                    [t rangeOfString:@"帖"].location != NSNotFound) { target = (NSInteger)i; break; }
             }
             if (target < 0 && titles.count >= 2) target = (NSInteger)titles.count - 1;
         } else {
@@ -844,9 +846,10 @@ static NSDictionary *BTBMyResolveCounts(void) {
     NSMutableArray *trace = [NSMutableArray array];
     if (prof) {
         BTBMyScanNumbers(prof, 0, d, trace);
+        BTBMyScanContainer(prof, 0, d, trace);
         for (NSString *key in BTBMyChildKeys()) {
             id child = BTBMyKVC(prof, key);
-            if (child) BTBMyScanNumbers(child, 1, d, trace);
+            if (child) { BTBMyScanNumbers(child, 1, d, trace); BTBMyScanContainer(child, 0, d, trace); }
         }
     }
 
@@ -1099,22 +1102,81 @@ static NSArray *BTBMyChildKeys(void) {
     return @[ @"user", @"profile", @"userInfo", @"userInfoItem", @"taUserInfoItem", @"personalInfo" ];
 }
 
+/* 字典/数组形态的容器（宿主的 user 很可能是 NSDictionary 或 JSON 模型）：按 key 归类 */
+static void BTBMyScanContainer(id node, int depth, NSMutableDictionary *out, NSMutableArray *trace) {
+    if (!node || depth > 4) return;
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)node;
+        for (id k in dict) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            id v = [dict objectForKey:k];
+            NSString *low = [(NSString *)k lowercaseString];
+            if ([v isKindOfClass:[NSNumber class]]) {
+                int kind = BTBMyClassifyIvar(low);
+                if (kind) {
+                    NSString *key = kind == 1 ? @"follow" : (kind == 2 ? @"fans" : @"forum");
+                    if (!out[key]) {
+                        out[key] = [NSString stringWithFormat:@"%lld", [(NSNumber *)v longLongValue]];
+                        [trace addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+                    }
+                }
+            } else {
+                BTBMyScanContainer(v, depth + 1, out, trace);
+            }
+        }
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) BTBMyScanContainer(v, depth + 1, out, trace);
+    }
+}
+
+/* 把对象上所有数字型 ivar 的名字+值打出来（只读数字，安全），用于定位真实字段名 */
+static void BTBMyTraceNumbers(id obj, NSString *tag, NSMutableArray *trace) {
+    if (!obj) return;
+    unsigned int cnt = 0;
+    Ivar *ivs = class_copyIvarList(object_getClass(obj), &cnt);
+    if (!ivs) return;
+    NSUInteger added = 0;
+    for (unsigned int k = 0; k < cnt && added < 24; k++) {
+        const char *cn = ivar_getName(ivs[k]);
+        if (!cn) continue;
+        long long v = 0;
+        if (!BTBMyNumFromIvar(obj, ivs[k], &v)) continue;
+        [trace addObject:[NSString stringWithFormat:@"%@.%s=%lld", tag, cn, v]];
+        added++;
+    }
+    free(ivs);
+}
+
 static void BTBMyCaptureProfileObject(id prof) {
     if (!prof) return;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSMutableArray *trace = [NSMutableArray array];
     NSMutableArray *seen = [NSMutableArray arrayWithObject:NSStringFromClass([prof class])];
     BTBMyScanNumbers(prof, 0, d, trace);
+    BTBMyScanContainer(prof, 0, d, trace);
     for (NSString *key in BTBMyChildKeys()) {
         id child = BTBMyKVC(prof, key);
         if (!child) continue;
-        [seen addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([prof class]), key]];
+        [seen addObject:[NSString stringWithFormat:@"%@.%@=%@", NSStringFromClass([prof class]), key,
+                         NSStringFromClass([child class])]];
         BTBMyScanNumbers(child, 1, d, trace);
+        BTBMyScanContainer(child, 0, d, trace);
     }
     if (d.count) BTBProfileCountsMerge(d);
     BTBLogAlways(@"[my] profile 取数：命中=%@ 看过=%@",
                  trace.count ? [trace componentsJoinedByString:@","] : @"无",
                  [seen componentsJoinedByString:@","]);
+    if (!d.count) {
+        /* 还是没命中：把数字字段名全打出来，下次照真名取 */
+        NSMutableArray *names = [NSMutableArray array];
+        BTBMyTraceNumbers(prof, @"prof", names);
+        for (NSString *key in @[ @"user", @"taUserInfoItem" ]) {
+            id child = BTBMyKVC(prof, key);
+            if (child) BTBMyTraceNumbers(child, key, names);
+        }
+        BTBLogAlways(@"[my] 数字字段清单（%@）：%@", NSStringFromClass([prof class]),
+                     names.count ? [names componentsJoinedByString:@","] : @"(没有数字型 ivar)");
+    }
 }
 
 void BTBInstallMyPageHooks(void) {

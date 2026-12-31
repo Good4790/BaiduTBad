@@ -739,3 +739,43 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 功能与 1.7.2 一致（关注/粉丝/吧走原生模型钩子 + 静默拉取；我的帖子按分段标题定位；消息页扫描扩到子列表）。
 
 产物：`BaiduTBad_1.7.3_RootHide.deb`。
+
+## 1.7.4 (2026-12-31) —— 「贴子」不是「帖子」、模型取数补字典形态、消息样本带 cell 类型
+
+### 1. 我的帖子还是落到「动态」
+
+日志：
+```
+[my] 分段：主页/贴子/动态（想去的 tab=2）
+[my] 分页已拨到 tab=2
+```
+宿主的分段标题写的是 **「贴子」**（贴），我按「帖子 / 主贴」匹配，一个都没对上，
+于是走了「找不到就用最后一项」的兜底 → 落到「动态」。
+本版匹配改成含「贴」或「帖」即命中，「主页/贴子/动态」会正确选到第 2 项。
+
+### 2. 关注/粉丝/吧：模型里「看了但没数字」
+
+日志：
+```
+[my] profile 取数：命中=无 看过=TBCUserProfileItem,TBCUserProfileItem.user,TBCUserProfileItem.taUserInfoItem
+```
+`user` / `taUserInfoItem` 这两个子对象**都取到了**（KVC 白名单生效），但它们身上没有
+名字含 follow/fans/forum 的数字 ivar —— 很可能是 `NSDictionary` / JSON 模型（没有 ivar），
+或字段名完全不是这几个词。
+
+本版补两件事：
+1. 子对象若是 `NSDictionary` / `NSArray`，按 key 递归走一遍（和 JSON 抓取同一套归类规则，
+   `concernedForumList` 这类先判 forum 再判 follow 的歧义也处理了）；
+2. 还是没命中时，把对象上**所有数字型 ivar 的名字+值**打出来：
+```
+[my] 数字字段清单（TBCUserProfileItem）：prof.xxx=12,user.yyy=97,...
+```
+下一版照真名取，不再猜。
+
+### 3. 消息页样本
+
+`[msg] 消息页文本样本：@我的 | 点赞 | 回复 | 粉丝` 说明只扫到了顶部分段标题。
+本版文本取值再兜 `attributedText / string / title / content / message` 与 `titleLabel`，
+并在样本行后面带上 `cell类型：…`，用来判断这些列表到底用哪几个 cell（下一版按类名兜底）。
+
+产物：`BaiduTBad_1.7.4_RootHide.deb`。

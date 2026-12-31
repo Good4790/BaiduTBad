@@ -1,5 +1,5 @@
 /*
- * BTBTabs.m —— 去掉底栏「视频」，并把剩下的 Tab 重新平均排版（v1.2.1）
+ * BTBTabs.m —— 去掉底栏「频道」(12.0.3 实测：「视频」已改名为「频道」)，并把剩下的 Tab 重新平均排版（v1.2.1）
  *
  * 12.0.3 的底栏有两种可能形态：
  *   A) UITabBarController 结构：viewControllers 就是底栏项；
@@ -41,13 +41,22 @@ static NSString *BTBTabTextOfVC(UIViewController *vc) {
     return [t isKindOfClass:[NSString class]] ? t : nil;
 }
 
+/* 12.0.3 实测底栏为：首页 / 进吧 / 频道 / 消息 / 我的 —— 要去掉的是「频道」，
+   「视频」只是老版本的说法，两个都认，避免以后版本改名。 */
+static BOOL BTBTabBlockedText(NSString *t) {
+    if (!t.length) return NO;
+    if ([t isEqualToString:@"频道"]) return YES;
+    if ([t isEqualToString:@"视频"]) return YES;
+    return NO;
+}
+
 static BOOL BTBTabVCIsVideo(UIViewController *vc) {
     if (![vc isKindOfClass:[UIViewController class]]) return NO;
     NSString *cn = NSStringFromClass([vc class]);
     if ([cn rangeOfString:@"Video"].location != NSNotFound) return YES;
+    if ([cn rangeOfString:@"Channel"].location != NSNotFound) return YES;
     NSString *t = BTBTabTextOfVC(vc);
-    if (t && [t rangeOfString:@"视频"].location != NSNotFound) return YES;
-    return NO;
+    return BTBTabBlockedText(t);
 }
 
 static NSArray *BTBTabFilteredVCs(NSArray *vcs) {
@@ -70,6 +79,8 @@ static NSArray *BTBTabFilteredVCs(NSArray *vcs) {
 #pragma mark - 数据层
 
 static char kBTBTabReportKey;
+static BOOL gBTBTabDataLayerEnabled = NO;
+static BOOL gBTBTabDataOffLogged = NO;
 
 /* 每个底栏类首次进入时打一条结构日志：有多少项、每项标题是什么。
    没有这条，就只能靠猜「视频」到底叫什么、在哪一层。 */
@@ -127,6 +138,17 @@ static void BTBTabApply(id tb) {
     NSArray *cur = ((NSArray *(*)(id, SEL))objc_msgSend)(tb, @selector(viewControllers));
     if (![cur isKindOfClass:[NSArray class]] || cur.count == 0) return;
 
+    /* 1.2.5：不再删 viewControllers。TBCTabBarController 的底栏是 TBCTabBar 自绘
+       （tbcTabBar / myTabBtn / jumpToVideoTab: 都按固定下标走），删掉一项会让
+       下标整体左移 —— 点「我的」会跳到「消息」。所以只做视觉层：隐藏那一项 + 重排。 */
+    if (!gBTBTabDataLayerEnabled) {
+        if (!gBTBTabDataOffLogged) {
+            gBTBTabDataOffLogged = YES;
+            BTBLogAlways(@"[tab] 数据层过滤停用（自绘 TBCTabBar，删 VC 会错位下标），只走视觉层");
+        }
+        return;
+    }
+
     BOOL hasVideo = NO;
     for (id vc in cur) { if (BTBTabVCIsVideo(vc)) { hasVideo = YES; break; } }
     if (!hasVideo) return;
@@ -150,7 +172,7 @@ static void BTBTabApply(id tb) {
     if (newSel < nv.count && [tb respondsToSelector:@selector(setSelectedIndex:)]) {
         ((void(*)(id, SEL, NSUInteger))objc_msgSend)(tb, @selector(setSelectedIndex:), newSel);
     }
-    BTBLogEvent(@"[tab] 数据层去视频：%lu -> %lu 项（选中 %lu）",
+    BTBLogEvent(@"[tab] 数据层去「频道」：%lu -> %lu 项（选中 %lu）",
                 (unsigned long)cur.count, (unsigned long)nv.count, (unsigned long)newSel);
 }
 
@@ -176,14 +198,25 @@ static BOOL BTBTabLocateItem(UIView *leaf, UIView *root, UIView **outBar, UIView
     return NO;
 }
 
+static NSComparisonResult BTBTabByX(id a, id b, void *ctx) {
+    CGFloat ax = ((UIView *)a).frame.origin.x, bx = ((UIView *)b).frame.origin.x;
+    if (ax < bx) return NSOrderedAscending;
+    if (ax > bx) return NSOrderedDescending;
+    return NSOrderedSame;
+}
+
 static void BTBTabRedistribute(UIView *bar) {
     NSMutableArray *items = [NSMutableArray array];
+    CGFloat barW = bar.bounds.size.width, barH = bar.bounds.size.height;
     for (UIView *s in bar.subviews) {
         if (s.hidden || s.alpha < 0.05) continue;
-        if (s.bounds.size.height < bar.bounds.size.height * 0.5) continue;
+        if (s.bounds.size.height < barH * 0.5) continue;
         if (s.bounds.size.width < 10.0) continue;
+        /* 只认「单项」宽度的子视图：整条背景 / 容器宽接近底栏，混进来会被切成一格 */
+        if (s.frame.size.width > barW * 0.45) continue;
         [items addObject:s];
     }
+    [items sortUsingFunction:BTBTabByX context:NULL];   /* 按屏幕上的左右顺序重排，不按 subviews 顺序 */
     if (items.count < 2) return;
     CGFloat w = bar.bounds.size.width / (CGFloat)items.count;
     CGFloat h = bar.bounds.size.height;
@@ -219,7 +252,7 @@ static void BTBTabVisualApply(UIView *root) {
         else if ([v isKindOfClass:[UIButton class]])
             t = [((UIButton *)v) titleForState:UIControlStateNormal];
 
-        if (t.length && [t rangeOfString:@"视频"].location != NSNotFound) {
+        if (BTBTabBlockedText(t)) {
             UIView *bar = nil, *item = nil;
             if (BTBTabLocateItem(v, root, &bar, &item) && bar && item) {
                 if (!item.hidden) {
@@ -248,7 +281,7 @@ static void BTBTabVisualApply(UIView *root) {
         if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
         else if ([v isKindOfClass:[UIButton class]])
             t = [((UIButton *)v) titleForState:UIControlStateNormal];
-        if (t.length && [t isEqualToString:@"视频"]) {
+        if (BTBTabBlockedText(t)) {
             CGRect r = [v convertRect:v.bounds toView:win];
             if (CGRectGetMidY(r) > win.bounds.size.height * 0.78) {
                 UIView *item = v.superview ?: v;
@@ -258,7 +291,7 @@ static void BTBTabVisualApply(UIView *root) {
                 if (!target.hidden) {
                     target.hidden = YES;
                     target.alpha = 0.0;
-                    BTBLogEvent(@"[tab] 兜底隐藏底栏「视频」 %@ %.0fx%.0f",
+                    BTBLogEvent(@"[tab] 兜底隐藏底栏「%@」 %@ %.0fx%.0f", t,
                                 NSStringFromClass([target class]),
                                 target.bounds.size.width, target.bounds.size.height);
                 }
@@ -282,7 +315,13 @@ static char kBTBTabTimerKey;
 - (void)tick:(NSTimer *)t {
     self.ticks += 1;
     UIViewController *h = self.host;
-    if (!h || self.ticks > 6) { [t invalidate]; return; }
+    if (!h || self.ticks > 6) {
+        /* 收尾时必须把 host 上的 timer 关联清掉，否则下一次 layout 想再排复查会被
+           "已经排过" 挡住，第二次切换底栏就再也不修了（1.2.4 之前一直有这个坑）。 */
+        if (h) objc_setAssociatedObject(h, &kBTBTabTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [t invalidate];
+        return;
+    }
     if (gBTBTabDepth > 0) return;
     gBTBTabDepth = 1;
     @try {
@@ -315,7 +354,7 @@ static IMP BTBTabOrigIMP(Class c, char *key) {
 }
 
 static void btb_tab_setVCs(id self, SEL _cmd, NSArray *vcs, BOOL animated) {
-    NSArray *nv = BTBTabFilteredVCs(vcs);
+    NSArray *nv = gBTBTabDataLayerEnabled ? BTBTabFilteredVCs(vcs) : vcs;
     if (!gBTBTabOrigSetVCs) return;
     ((void(*)(id, SEL, NSArray *, BOOL))gBTBTabOrigSetVCs)(self, _cmd, nv, animated);
 }

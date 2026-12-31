@@ -176,3 +176,47 @@ if (gBTBTabDepth > 0) return;    // ← 深度到这才置位，已经晚了
 - swizzle 失败日志补上「原方法/替换方法/isClass」三个布尔。
 
 产物：`BaiduTBad_1.2.4_RootHide.deb`（53,512 字节）。1.2.3 归入 `archive/`。
+
+## 1.2.5 (2026-12-31) —— 首次拿到真实结构，改按类做
+
+1.2.4 的日志（用户回传，19:15:40 起）给出了决定性事实：
+
+```
+[tab] 结构 cls=TBCTabBarController vcs=5
+       [首页(TBCChoicenessScrollViewController),进吧(UIViewController),频道(UIViewController),消息(UIViewController),我的(UIViewController)]
+       下部文字=[首页,进吧,消息,我的,频道,…]
+```
+
+### 根因：1.1.0～1.2.4 一直在找不存在的东西
+
+- **底栏第三项叫「频道」，不是「视频」。** 五版全部按「视频」匹配，`BTBTabVCIsVideo` 恒为 NO，
+  `BTBTabVisualApply` 永远搜不到文本 → 一条改造日志都没有。用户最初的原话就是「底栏的**频道**去掉」，
+  是后续需求描述把它记成了「视频」，代码跟着错到底。
+- **「我的」页不是「行」，是按钮网格。** dump 显示 `TBCDynamicPersonalFunctionsView` 由一堆
+  `TBCDynamicPersonalFunctionButton` 组成，数据来自 `TBCDynamicPersonalFunctionsDataSource`
+  （`collectionItem` / `historyItem` / `cardBagItem` / `liveItem` / `membershipItem` / `serviceCenterItem` / `items`）。
+  旧代码在里面找「我的帖子/我的收藏/浏览历史」三「行」并搬 frame，方向本身就不成立。
+- 附带修掉一个长期隐性 bug：`BTBTabScheduleRecheck` 用「host 上有没有 timer 关联」判重，
+  但收尾时只 invalidate 不清关联 → **整个进程只会修第一次**，之后任何 layout 都不再排复查。
+
+### 改法
+
+**底栏（需求 1）**：数据层过滤**主动停用**。`TBCTabBarController` 的底栏是 `TBCTabBar` 自绘
+（`tbcTabBar` / `myTabBtn` / `jumpToVideoTab:` 按固定下标走），删 `viewControllers` 会让下标整体左移
+——点「我的」会跳到「消息」。改成纯视觉层：按文案「频道」/「视频」定位 item → `hidden` + `alpha=0` →
+同级可见项按屏幕左右顺序（`frame.origin.x` 排序，不再按 `subviews` 顺序）等分整条宽度。
+等分对象加了「单项宽度 ≤ 底栏宽 45%」过滤，避免把整条背景容器也切成一格。
+
+**我的页（需求 2/3/4）**：新增 `src/BTBPPClass.m`，挂在三个类上：
+- `TBCDynamicPersonalFunctionsDataSource -bindData:` → `items` 重写成恰好三项
+  `[我的帖子, 我的收藏, 浏览历史]`；「我的帖子」没有现成项时**从「我的收藏」克隆**
+  （KVC 拷 `title/iconName/showRedPoint/btnType`），图标天然同款镂空（需求 3）；
+  其余 11 个入口随 `items` 消失（需求 2 的入口部分）。
+- `TBCDynamicPersonalFunctionsView -setupSubviews / -refreshColorAndSetupSubviews` →
+  收集 `FunctionButton`，只留三项，按 [帖子,收藏,历史] 排一行三列（宽=网格/3、高=网格高）（需求 4）。
+- `TBCPersonalCreateCenterView -setupSubviews` → 隐藏胶囊并把高度压成 0，下方内容自然上移占位（需求 2 的胶囊部分）。
+- 宿主布局会把 frame 写回去 → `BTBPPKeeper` 0.2s×6 复查把改动压回；`BTBPPKeepViews` 结束后清空。
+- 旧的「文案找行 + 搬 frame」整段停用（`BTBPPApply` 里采样后直接 return），只保留视图树导出（深度放到 8、预算 900），
+  两套逻辑不再互相打架。
+
+产物：`BaiduTBad_1.2.5_RootHide.deb`（54,092 字节）。1.2.4 归入 `archive/`。

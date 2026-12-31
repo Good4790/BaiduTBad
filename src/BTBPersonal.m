@@ -116,7 +116,7 @@ static UIButton *BTBPPFindButton(UIView *v, int depth) {
 #pragma mark - 视图树采样（DebugLog）
 
 static void BTBPPDumpTree(UIView *root, int depth, NSUInteger *budget, NSMutableString *out) {
-    if (!root || depth > 5 || *budget == 0) return;
+    if (!root || depth > 8 || *budget == 0) return;
     (*budget)--;
     NSString *t = BTBPPTextOf(root);
     [out appendFormat:@"%*s%@ %@ %.0fx%.0f@%.0f,%.0f%@\n", depth * 2, "",
@@ -203,6 +203,19 @@ static void BTBPPApply(id host, UIView *root) {
         BTBLogAlways(@"[personal] 进入 %@ 文字采样=[%@]", hostName,
                      [texts componentsJoinedByString:@"|"]);
     }
+
+    /* 1.2.5：真正的整形走 BTBPPClass.m（按 TBCPersonalCreateCenterView /
+       TBCDynamicPersonalFunctionsView / TBCDynamicPersonalFunctionsDataSource 的类结构做），
+       这里只用文案找行的老逻辑全部停用，避免两套逻辑互相打架把版面写乱。
+       保留视图树导出，作为下一次改版的结构依据。 */
+    if (!gBTBPPDumpedOnce || BTBDebugLog) {
+        gBTBPPDumpedOnce = YES;
+        NSUInteger budget = 900;
+        NSMutableString *out = [NSMutableString stringWithFormat:@"[personal] 视图树 host=%@\n", hostName];
+        BTBPPDumpTree(root, 0, &budget, out);
+        BTBLogAlways(@"[personal] %@", out);
+    }
+    return;
 
     BTBPPRows rows = {NULL, NULL, NULL, NULL};
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];

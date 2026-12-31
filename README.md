@@ -173,3 +173,14 @@ tests/pb_test.c    protobuf 规则自测（合成报文）
 `getFeedAd`、`adBid`、`getForumAlbum`、`getInterestClassList` 在 12.0.3 已消失；广告主入口改为
 `/c/f/frs/getadlist`（`GetADList.DataRes.ad_list`）与 `FrsPage.Adkiller.ad_list`；
 吧详情/吧入口/个人中心是 Flutter 页面，网络走 Dart 自己的 socket，进程内 `NSURLProtocol` 覆盖不到。
+
+### 12.0.3 真实结构（1.2.5 起的事实依据，改版先看这里）
+
+- 底栏：`TBCTabBarController` + 自绘 `TBCTabBar`，5 项 = **首页 / 进吧 / 频道 / 消息 / 我的**
+  （第三项是「频道」，不是「视频」；「视频」是老版本叫法）。删 `viewControllers` 会错位下标，只能做视觉层。
+- 我的页：`TBCDynamicPersonalFunctionsView`（按钮网格，`TBCDynamicPersonalFunctionButton`）
+  + `TBCPersonalCreateCenterView`（创作中心胶囊），数据来自
+  `TBCDynamicPersonalFunctionsDataSource`（`items` / `collectionItem` / `historyItem` / `cardBagItem` / …）。
+  入口不是「行」，是按 items 生成的按钮。
+- 日志：`<贴吧容器>/tmp/BaiduTBad.log`。关键行 `[tab] 结构 …`、`[tab] 视觉层移除底栏项`、
+  `[personal] items 重写 …`、`[personal] 网格 …`、`[personal] 隐藏创作中心胶囊 …`。

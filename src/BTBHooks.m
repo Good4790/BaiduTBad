@@ -131,5 +131,6 @@ __attribute__((constructor)) static void BTBInit(void) {
         /* UI 侧：底栏去视频 Tab、我的页整形 */
         BTBInstallTabHooks();
         BTBInstallPersonalHooks();
+        BTBPPInstallClassHooks();
     }
 }

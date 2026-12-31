@@ -891,8 +891,9 @@ static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) {
         @try {
-            target.transform = CGAffineTransformIdentity;
-            top.view.transform = CGAffineTransformIdentity;
+            /* 关键：这里**不要**把 transform 复位。复位会让页面瞬间弹回屏幕中间，
+             * 紧接着宿主的返回动画再把它推走 —— 用户看到的就是"页面回来一次又飞走"。
+             * 保持屏外，等 pop 完成后再决定是否复位。 */
             if (gAniSnap) { [gAniSnap removeFromSuperview]; gAniSnap = nil; }
             if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
             if (gAniOwnBelow && gAniBelow) {
@@ -1075,30 +1076,42 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
 
     /* 先自己滑出去（这就是动画），动画结束后再让宿主/系统完成 pop(NO) */
     __unsafe_unretained id selfRef = self;
+    __unsafe_unretained UIView *tgt = gAniTarget ?: n.topViewController.view;
     NSUInteger depthBefore = n.viewControllers.count;
     BTBMySwipeCommit(n, ^{
         NSUInteger before = n.viewControllers.count;
         if (hostBack) {
             BTBLogAlways(@"[my] 右滑 → 动画结束，走宿主返回 %@（%@）", NSStringFromSelector(backSel), NSStringFromClass(top.class));
-            /* 关键：宿主的返回会自己再播一次转场动画 —— 必须关掉，否则用户看到"返回两次" */
+            /* 宿主返回自己会再播一次转场：UIView 动画与 CALayer 隐式动画都关掉 */
             BOOL anims = [UIView areAnimationsEnabled];
             [UIView setAnimationsEnabled:NO];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [CATransaction setAnimationDuration:0];
             @try { ((void (*)(id, SEL, id))objc_msgSend)(top, backSel, nil); } @catch (NSException *e) { }
+            [CATransaction commit];
             [UIView setAnimationsEnabled:anims];
         }
-        /* 宿主没动栈才由我们 pop；已经退了绝不二次 pop（否则一次滑退两层） */
-        if (n.viewControllers.count == before && n.viewControllers.count >= 2) {
-            BTBLogAlways(@"[my] 右滑 → 宿主未动栈，非交互 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
-            @try {
-                id popped = [n popViewControllerAnimated:NO];
-                BTBLogAlways(@"[my] 右滑：pop(NO) 返回 %@（栈深=%lu）", popped ? NSStringFromClass([popped class]) : @"nil",
-                             (unsigned long)n.viewControllers.count);
-            } @catch (NSException *e) { }
-        } else {
-            BTBLogAlways(@"[my] 右滑：已完成返回（%lu → %lu），不再二次 pop",
-                         (unsigned long)depthBefore, (unsigned long)n.viewControllers.count);
-        }
-        [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
+        /* 宿主可能是异步 pop：等一拍再判定，避免"宿主退一层 + 我们再退一层" */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (n.viewControllers.count == before && n.viewControllers.count >= 2) {
+                BTBLogAlways(@"[my] 右滑 → 宿主未动栈，非交互 pop（栈深=%lu）", (unsigned long)n.viewControllers.count);
+                @try {
+                    id popped = [n popViewControllerAnimated:NO];
+                    BTBLogAlways(@"[my] 右滑：pop(NO) 返回 %@（栈深=%lu）", popped ? NSStringFromClass([popped class]) : @"nil",
+                                 (unsigned long)n.viewControllers.count);
+                } @catch (NSException *e) { }
+            } else {
+                BTBLogAlways(@"[my] 右滑：已完成返回（%lu → %lu），不再二次 pop",
+                             (unsigned long)depthBefore, (unsigned long)n.viewControllers.count);
+            }
+            /* pop 已经落地（页面被换掉/移除），此时复位位移没人看得见；
+             * 若没退成功，复位正好把页面放回原位。两种情况都必须复位，
+             * 因为 UINavigationTransitionView 会被下一页面复用，留着位移会把新页面挪到屏外。 */
+            if (tgt) tgt.transform = CGAffineTransformIdentity;
+            top.view.transform = CGAffineTransformIdentity;
+            [selfRef performSelector:@selector(verifyBack:) withObject:nil afterDelay:0.5];
+        });
     });
 }
 @end

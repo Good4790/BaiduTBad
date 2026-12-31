@@ -1132,3 +1132,12 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
   1. **返回后出现两次返回页面**：我们的 0.24s 滑出动画结束后又调了宿主 `onBack` / `navigationViewDidClickBackButton:`，宿主自己再播一次 pop 转场 → 第二段动画可见。修法：调用宿主返回时 `[UIView setAnimationsEnabled:NO]` 包起来（返回瞬间完成，不再二次转场），结束后恢复。
   2. **下层页向左回弹掉帧**：动画对象是下层**真实页面**，它首次进入渲染管线，中途上屏会掉帧。修法：准备阶段对下层页 `snapshotViewAfterScreenUpdates:YES` 取快照，插在下层 page 之上、转场层之下（`insertSubview:atIndex:idx+1`），手势期间只移动**快照**；动画结束移除快照并把真实页面放回原 frame。
 - 防二次 pop：pop 前比对调用前后 `viewControllers.count`，宿主已动栈就绝不再 pop（否则一次滑动退两层）。
+
+## 1.9.2
+- 用户反馈 1.9.1「当前页返回后还有一次返回动画，中间停一下再快速往右消失」。
+- 根因：`BTBMySwipeCommit` 的 completion 里**先把 transform 复位成 identity**，页面瞬间弹回屏幕中央 → 紧接着宿主的返回（即便关了 UIView 动画）仍可能有一次转场/CALayer 隐式动画把它推走，于是看到"回来一次又飞走"，而且中间有停顿。
+- 修法：
+  1. completion 里**不复位位移**，页面保持在屏外；`gAniSnap` 移除、真实下层页归位照旧；
+  2. 调用宿主返回时同时关 `[UIView setAnimationsEnabled:NO]` 与 `CATransaction disableActions`（setAnimationDuration:0），彻底掐掉二次转场；
+  3. 判定 pop 改为 `dispatch_after 0.12s` 再比对栈深，避免宿主异步 pop 时"宿主退一层 + 我们再退一层"；
+  4. 复位位移统一放到判定之后无条件执行（此时页面已被换掉或需要放回），并注意 `UINavigationTransitionView` 会被下一页面复用，绝不能让位移残留。

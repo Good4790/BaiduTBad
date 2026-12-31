@@ -641,8 +641,75 @@ static NSData *BTBRewriteProto(BTBRule rule, NSData *body) {
     return result;
 }
 
+#pragma mark - profile 数字抓取（「关注/粉丝/吧」的真实来源）
+
+NSString *const BTBProfileCountsReadyNotification = @"BTBProfileCountsReady";
+static NSMutableDictionary *gBTBProfCounts = nil;
+
+NSDictionary *BTBProfileCountsCached(void) {
+    @synchronized([NSNotificationCenter class]) {
+        return gBTBProfCounts ? [gBTBProfCounts copy] : nil;
+    }
+}
+
+static int BTBProfKeyKind(NSString *low) {
+    if ([low rangeOfString:@"fans"].location != NSNotFound) return 2;
+    if ([low rangeOfString:@"forum"].location != NSNotFound) return 3;
+    if ([low rangeOfString:@"follow"].location != NSNotFound ||
+        [low rangeOfString:@"concern"].location != NSNotFound) return 1;
+    return 0;
+}
+
+static void BTBProfWalkJSON(id node, int depth, NSMutableDictionary *out, NSMutableArray *trace) {
+    if (!node || depth > 6) return;
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        for (NSString *k in (NSDictionary *)node) {
+            id v = [(NSDictionary *)node objectForKey:k];
+            if ([v isKindOfClass:[NSNumber class]]) {
+                int kind = BTBProfKeyKind(k.lowercaseString);
+                if (kind) {
+                    NSString *key = kind == 1 ? @"follow" : (kind == 2 ? @"fans" : @"forum");
+                    if (!out[key]) {
+                        out[key] = [NSString stringWithFormat:@"%lld", [(NSNumber *)v longLongValue]];
+                        [trace addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+                    }
+                }
+            } else {
+                BTBProfWalkJSON(v, depth + 1, out, trace);
+            }
+        }
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) BTBProfWalkJSON(v, depth + 1, out, trace);
+    }
+}
+
+static void BTBProfileCapture(NSData *body) {
+    if (!body.length) return;
+    id root = nil;
+    @try {
+        root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    } @catch (NSException *e) { root = nil; }
+    if (!root) { BTBLogEvent(@"[prof] profile 响应不是 JSON，抓不到数字"); return; }
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
+    NSMutableArray *trace = [NSMutableArray array];
+    BTBProfWalkJSON(root, 0, found, trace);
+    if (!found.count) {
+        BTBLogEvent(@"[prof] profile JSON 里没找到关注/粉丝/吧数字");
+        return;
+    }
+    @synchronized([NSNotificationCenter class]) {
+        if (!gBTBProfCounts) gBTBProfCounts = [NSMutableDictionary dictionary];
+        [gBTBProfCounts addEntriesFromDictionary:found];
+    }
+    BTBLogAlways(@"[prof] 抓到数字：%@ %@", found, trace.count ? [trace componentsJoinedByString:@","] : @"");
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSNotification *note = [NSNotification notificationWithName:BTBProfileCountsReadyNotification object:nil];
+    [nc performSelectorOnMainThread:@selector(postNotification:) withObject:note waitUntilDone:NO];
+}
+
 NSData *BTBRewriteBodyForRule(BTBRule rule, NSData *body, NSURL *url) {
     if (rule == BTBRuleNone || body.length == 0) return nil;
+    if (rule == BTBRuleProfile) BTBProfileCapture(body);
     switch (rule) {
         case BTBRuleSyncConfig:
         case BTBRuleProfile:

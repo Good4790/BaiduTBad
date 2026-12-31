@@ -68,6 +68,32 @@ static id BTBCallIN2(id obj, NSString *selName, id a1, BOOL a2) {
     return (__bridge id)ret;
 }
 
+static void BTBCallBool1(id obj, NSString *selName, BOOL v) {
+    if (!obj) return;
+    SEL s = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:s]) return;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:s];
+    if (!sig) return;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = obj;
+    inv.selector = s;
+    [inv setArgument:&v atIndex:2];
+    [inv invoke];
+}
+
+static void BTBCallInt1(id obj, NSString *selName, NSInteger v) {
+    if (!obj) return;
+    SEL s = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:s]) return;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:s];
+    if (!sig) return;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = obj;
+    inv.selector = s;
+    [inv setArgument:&v atIndex:2];
+    [inv invoke];
+}
+
 static void BTBCallVoid1(id obj, NSString *selName, id a1) {
     if (!obj) return;
     SEL s = NSSelectorFromString(selName);
@@ -135,12 +161,15 @@ typedef NS_ENUM(NSInteger, BTBMyStatKind) {
 /* 前置声明 */
 static UIImage *BTBMySymbol(NSString *name, CGFloat pt);
 static NSDictionary *BTBMyResolveUser(void);
+static NSDictionary *BTBMyResolveCounts(void);
+static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value);
 static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from);
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel);
 static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid);
 static UIViewController *BTBTopMostVC(void);
 static void BTBMyPush(UIViewController *vc);
 static void BTBMyOpenStats(BTBMyStatKind kind, NSString *uid);
+static void BTBMyOpenProfileTab(NSString *uid, NSInteger tabIndex);
 static UITabBarController *BTBFindTabController(void);
 
 #pragma mark - 单个入口（图标在上、文字在下）
@@ -320,8 +349,22 @@ static UITabBarController *BTBFindTabController(void);
             [arr addObject:e];
         }
         _entries = arr;
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(refreshCounts)
+                                                     name:BTBProfileCountsReadyNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)refreshCounts {
+    NSDictionary *counts = BTBMyResolveCounts();
+    if (!counts) return;
+    if (counts[@"follow"]) self.followLabel.attributedText = BTBMyCountPairText(@"关注", counts[@"follow"]);
+    if (counts[@"fans"]) self.fansLabel.attributedText = BTBMyCountPairText(@"粉丝", counts[@"fans"]);
+    if (counts[@"forum"]) self.forumLabel.attributedText = BTBMyCountPairText(@"吧", counts[@"forum"]);
+    [self setNeedsLayout];
 }
 
 /* SF Symbols：矢量、自动深色模式 */
@@ -398,10 +441,10 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
         CGSize fit = [l sizeThatFits:CGSizeMake(maxX - cx, 18.0)];
         CGFloat lw = ceil(fit.width);
         if (cx + lw > maxX) lw = maxX - cx;
-        if (lw < 8.0) lw = 8.0;
+        if (lw < 26.0) lw = 26.0;
         c.frame = CGRectMake(cx - 2.0, cy - 6.0, lw + 4.0, 30.0);   /* 上下各多 6pt，好点 */
         l.frame = CGRectMake(2.0, 6.0, lw, 18.0);
-        cx += lw + 24.0;
+        cx += lw + 30.0;
     }
     self.userCard.frame = CGRectMake(pad, cardY, w - pad * 2.0, avatar);
 
@@ -429,10 +472,7 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
 
 - (void)openSelfHome {
     BTBLogAlways(@"[my] 点击 用户卡 → 自己的主页");
-    Class c = NSClassFromString(@"TBCRebornPersonalHomeViewController");
-    id vc = c ? BTBCallIN2([c alloc], @"initWithUserID:isHost:", (self.uid.length ? self.uid : @""), YES) : nil;
-    if (!vc) { BTBLogAlways(@"[my] 个人主页类打不开"); return; }
-    BTBMyPush(vc);
+    BTBMyOpenProfileTab(self.uid, 0);
 }
 
 - (void)entryTapped:(BTBMyEntryView *)sender {
@@ -459,6 +499,8 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
     [self setNeedsLayout];
     NSString *url = user[@"url"];
     if (url.length) [self performSelectorInBackground:@selector(loadAvatarInBackground:) withObject:url];
+    [self performSelector:@selector(refreshCounts) withObject:nil afterDelay:0.8];
+    [self performSelector:@selector(refreshCounts) withObject:nil afterDelay:2.0];
 }
 
 - (void)loadAvatarInBackground:(NSString *)urlStr {
@@ -478,6 +520,23 @@ static NSAttributedString *BTBMyCountPairText(NSString *key, NSString *value) {
     self.avatarView.image = img;
 }
 
+@end
+
+/* 页面建好后再把分页拨到指定 tab（performSelector:afterDelay: 的目标） */
+@interface UIViewController (BTBMyTab)
+@end
+@implementation UIViewController (BTBMyTab)
+- (void)btbJumpToTab:(NSNumber *)idx {
+    NSInteger i = idx.integerValue;
+    @try {
+        if ([self respondsToSelector:NSSelectorFromString(@"gotoTabPageWithIndex:")]) {
+            BTBCallInt1(self, @"gotoTabPageWithIndex:", i);
+            BTBLogAlways(@"[my] 分页已拨到 tab=%ld（%@）", (long)i, NSStringFromClass([self class]));
+        }
+    } @catch (NSException *e) {
+        BTBLogAlways(@"[my] 拨页异常：%@", e.reason);
+    }
+}
 @end
 
 #pragma mark - 打开页面
@@ -513,6 +572,7 @@ static void BTBMyPush(UIViewController *vc) {
     UINavigationController *nav = top.navigationController;
     if (!nav && [top isKindOfClass:[UINavigationController class]]) nav = (UINavigationController *)top;
     if (nav) {
+        @try { vc.hidesBottomBarWhenPushed = YES; } @catch (NSException *e) { }
         [nav pushViewController:vc animated:YES];
     } else {
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -538,6 +598,13 @@ static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
  * 所以路由这条路作废：入口一律直接 alloc 原生 VC。 */
 static void BTBMyClassFallback(BTBMyEntryKind kind, NSString *uid) {
     if (kind == BTBMyEntryPost) {
+        /* 帖子页必须放在分页容器里：单推 TBCRebornPersonalPostViewController 会「内容能显示但滑不动、点不开」
+           （容器负责 canScroll / 上下拉 / 点击回调） */
+        if (NSClassFromString(@"TBCRebornPersonalTabController")) {
+            BTBLogAlways(@"[my] 入口 帖子 → 个人页分页容器(帖子页)");
+            BTBMyOpenProfileTab(uid, 2);
+            return;
+        }
         Class c = NSClassFromString(@"TBCRebornPersonalPostViewController");
         id vc = c ? BTBCallIN2([c alloc], @"initWithUserID:isHost:", (uid.length ? uid : @""), NO) : nil;
         if (vc) { BTBLogAlways(@"[my] 入口 帖子 → RebornPersonalPost"); BTBMyPush(vc); return; }
@@ -558,6 +625,36 @@ static void BTBMyOpenEntry(BTBMyEntryKind kind, NSString *uid, UIView *from) {
         BTBMyClassFallback(kind, uid);
     } @catch (NSException *e) {
         BTBLogAlways(@"[my] 入口异常：%@", e.reason);
+    }
+}
+
+/* 个人主页 / 我的帖子：宿主真正的容器是 TBCRebornPersonalTabController（头部 + 分页：
+   主页 feed / 时间线 / 帖子，自己管滚动与点击回调）。单推子页会「显示正常但滑不动、点不开」。 */
+static void BTBMyOpenProfileTab(NSString *uid, NSInteger tabIndex) {
+    NSString *u = uid.length ? uid : @"";
+    Class c = NSClassFromString(@"TBCRebornPersonalTabController");
+    id vc = nil;
+    if (c) {
+        vc = BTBCall0([c alloc], @"init");
+        if (vc) {
+            BTBCallVoid1(vc, @"setUserID:", u);
+            BTBCallBool1(vc, @"setIsHost:", YES);
+            BTBCallInt1(vc, @"setCurrentTabIndex:", tabIndex);
+            UIViewController *top = BTBTopMostVC();
+            if (top.navigationController) BTBCallVoid1(vc, @"setNavigationVC:", top.navigationController);
+        }
+    }
+    if (!vc) {
+        Class h = NSClassFromString(@"TBCRebornPersonalHomeViewController");
+        vc = h ? BTBCallIN2([h alloc], @"initWithUserID:isHost:", u, YES) : nil;
+        if (vc) BTBLogAlways(@"[my] 分页容器缺失，退主页单页");
+    }
+    if (!vc) { BTBLogAlways(@"[my] 个人主页打不开"); return; }
+    BTBLogAlways(@"[my] 打开个人页容器 tab=%ld uid=%@", (long)tabIndex, u);
+    BTBMyPush(vc);
+    if (tabIndex > 0) {
+        /* 分页控件建好后再校正一次到指定页（有些版本 viewDidLoad 里会重置 currentTabIndex） */
+        [vc performSelector:NSSelectorFromString(@"btbJumpToTab:") withObject:@(tabIndex) afterDelay:0.6];
     }
 }
 
@@ -735,10 +832,19 @@ static NSDictionary *BTBMyResolveCounts(void) {
         }
     }
 
-    BTBLogAlways(@"[my] 统计数据 关注=%@ 粉丝=%@ 吧=%@（profile=%@；命中=%@）",
+    /* 管理器里拿不到时，用 profile 接口响应里抓到的数字（Flutter 页请求时顺手截下） */
+    NSDictionary *web = BTBProfileCountsCached();
+    if (web.count) {
+        for (NSString *k in @[ @"follow", @"fans", @"forum" ]) {
+            if (!d[k] && web[k]) d[k] = web[k];
+        }
+    }
+
+    BTBLogAlways(@"[my] 统计数据 关注=%@ 粉丝=%@ 吧=%@（profile=%@；命中=%@；接口=%@）",
                  d[@"follow"] ?: @"?", d[@"fans"] ?: @"?", d[@"forum"] ?: @"?",
                  prof ? NSStringFromClass([prof class]) : @"缺失",
-                 trace.count ? [trace componentsJoinedByString:@","] : @"无");
+                 trace.count ? [trace componentsJoinedByString:@","] : @"无",
+                 web.count ? web : @"无");
     return d.count ? d : nil;
 }
 

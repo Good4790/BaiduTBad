@@ -49,6 +49,10 @@ void BTBLogAlways(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 /* 每个进程前 N 条事件无论开关都写，便于装机后确认是否真的拦到了请求 */
 void BTBLogEvent(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
+/* profile 接口（/c/u/user/profile）里抓到的关注/粉丝/吧数字；页面拿到后自己刷新 */
+NSDictionary *BTBProfileCountsCached(void);
+extern NSString *const BTBProfileCountsReadyNotification;
+
 /* 规则匹配 */
 BTBRule BTBRuleForURL(NSURL *url);
 

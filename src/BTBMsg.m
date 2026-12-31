@@ -46,6 +46,13 @@ static NSString *BTBMsgTextOf(UIView *v) {
     if ([v isKindOfClass:[UILabel class]]) return ((UILabel *)v).text;
     if ([v isKindOfClass:[UITextView class]]) return ((UITextView *)v).text;
     if ([v isKindOfClass:[UITextField class]]) return ((UITextField *)v).text;
+    /* 宿主自绘文本控件（TBCRichText / YYLabel 之类）不一定有 .text 属性，KVC 再兜一层 */
+    if ([v respondsToSelector:NSSelectorFromString(@"text")]) {
+        id t = nil;
+        @try { t = [v valueForKey:@"text"]; } @catch (NSException *e) { t = nil; }
+        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length]) return t;
+        if ([t isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)t length]) return [(NSAttributedString *)t string];
+    }
     if ([v isKindOfClass:[UIButton class]]) {
         UIButton *b = (UIButton *)v;
         NSString *t = [b titleForState:UIControlStateNormal];
@@ -78,6 +85,7 @@ static void BTBMsgSweep(UIView *root) {
     [queue addObject:root];
     int guard = 0;
     NSUInteger hits = 0;
+    NSMutableArray *samples = [NSMutableArray array];
     while (queue.count && guard++ < 600) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
@@ -101,9 +109,24 @@ static void BTBMsgSweep(UIView *root) {
             }
             continue;   /* 整条已隐藏，不再往里走 */
         }
+        if (t.length && samples.count < 14) {
+            NSString *shortT = t.length > 20 ? [t substringToIndex:20] : t;
+            if (![samples containsObject:shortT]) [samples addObject:shortT];
+        }
         if (v.subviews.count) [queue addObjectsFromArray:v.subviews];
     }
     if (hits) BTBLogAlways(@"[msg] 本轮屏蔽 %lu 条", (unsigned long)hits);
+    {
+        static NSString *sLastSamples = nil;
+        static CFAbsoluteTime sLastLog = 0;
+        NSString *joined = [samples componentsJoinedByString:@" | "];
+        CFAbsoluteTime now2 = CFAbsoluteTimeGetCurrent();
+        if (joined.length && ![joined isEqualToString:sLastSamples] && now2 - sLastLog > 4.0) {
+            sLastSamples = joined;
+            sLastLog = now2;
+            BTBLogAlways(@"[msg] 消息页文本样本：%@", joined);
+        }
+    }
 }
 
 /* 整页扫描带节流：滚动时 layoutSubviews 触发很频繁，不节流会变成每帧全树扫描 */
@@ -126,7 +149,7 @@ static void BTBMsgSweepThrottled(UIView *root) {
 }
 @end
 
-@implementation UIView (BTBMsgPage)
+@implementation UIViewController (BTBMsgPage)
 - (void)btbmsg_viewDidAppear:(BOOL)animated {
     [self btbmsg_viewDidAppear:animated];
     NSString *cn = NSStringFromClass([self class]);

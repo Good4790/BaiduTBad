@@ -618,3 +618,54 @@ marks = 收藏。它的方法表有 `marksModel` / `updateMarks` / `updateMarksB
 下次出问题一眼能判断是「页面没内容」还是「数据没取到」。
 
 产物：`BaiduTBad_1.7.0_RootHide.deb`。
+
+## 1.7.1 (2026-12-31) —— 主页/帖子放进分页容器、统计数字改从 profile 接口抓、消息钩子修好
+
+### 1. 「我的主页」空白 + 「我的帖子」滑不动/点不开
+
+根因：`TBCRebornPersonalHomeViewController` / `TBCRebornPersonalPostViewController` 这两个**不是整页**，
+它们只是宿主个人页容器 `TBCRebornPersonalTabController`（237 个方法）里的**子页**。容器负责：
+`canScrollContentView` / `subViewControllerDidScrollWithOffsetY:` / 上下拉刷新 / 点击回调 / 分段切换。
+把子页单独 push，就会有「内容能渲染、但滚不动也点不开」这种半死状态。
+
+本版改成打开容器本身：
+`TBCRebornPersonalTabController` + `setUserID:` + `setIsHost:YES` + `setCurrentTabIndex:` +
+`setNavigationVC:`（它自己的返回按钮要用），push 后 0.6s 再 `gotoTabPageWithIndex:` 校正一次分页。
+- 用户卡（头像/昵称）→ 容器 tab=0（主页 feed）
+- 我的帖子 → 容器 tab=2（帖子页）
+容器缺失才退回单页实现。
+
+### 2. 关注/粉丝/吧 一直是「-」
+
+1.7.0 的 ivar 扫描日志给出了明确答案：`命中=无`。也就是 `TBCPersonalInfoManager.cachedProfile`
+（`TBCUserProfileItem`）里当时**连 `user` 子对象都是空的**，字段名没问题，是对象没数据。
+
+本版从**网络侧**取：`/c/u/user/profile` 的 JSON 响应在我们改写流程里本来就会经过，
+新增 `BTBProfileCapture()` 递归扫这份 JSON 的数字字段（键名含 follow/concern、fans、forum 归类），
+缓存到内存并 `postNotification:`（主线程）通知页面刷新。
+页面侧：挂载后 0.8s / 2.0s 各重试一次读管理器，收到通知立刻刷新三个 label。
+日志：
+```
+[prof] 抓到数字：{follow = 97; fans = 12; forum = 154} follow_num=97,fans_num=12,...
+[my] 统计数据 关注=97 粉丝=12 吧=154（profile=…；接口={...}）
+```
+
+### 3. 消息页屏蔽两个都没生效
+
+日志里 5 条 `[msg] swizzle 失败 viewDidAppear:`。原因是一个低级错误：
+替换方法 `btbmsg_viewDidAppear:` 写在了 **UIView 的分类**里，而 `UIViewController` 不是 `UIView` 的子类，
+`class_getInstanceMethod(cls, 替换选择子)` 自然找不到。
+本版把分类挪到 `UIViewController` 上。
+
+另外消息 cell 的文本控件不一定是 `UILabel`（宿主有自绘富文本），文本取值加了 KVC 兜底
+（`valueForKey:@"text"`，同时兼容 `NSAttributedString`），并新增文本打样日志：
+```
+[msg] 消息页文本样本：贴吧活动君v1 | 回复 | 赞 | …
+```
+下次若还没屏蔽掉，看这一行就知道真实文案长什么样。
+
+### 4. 统计项字体挤
+
+三项间距 24pt → 30pt，每项最小宽度 26pt，控件比文字上下各多 6pt（好点、不重叠）。
+
+产物：`BaiduTBad_1.7.1_RootHide.deb`。

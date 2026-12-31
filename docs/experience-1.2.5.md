@@ -41,3 +41,17 @@
 - `BaiduTBad/src/BTBPPClass.m`：数据源 `items` 重写 + 网格修剪排布 + 组件隐藏压扁 + 幂等定时复查的完整骨架（纯 C/ObjC，无 block）。
 - `BaiduTBad/src/BTBTabs.m` 里的 `BTBTabReport`：底栏结构一次性导出（标题/类名/下部文字）。
 - `experience/tweak-ui-slim-host-by-runtime-structure-not-field-names.md`（上一版：字段白名单先验）
+
+## 追加（1.2.6）：UITabBar 的项不是视图，是 `items`
+
+- 宿主底栏是 `TBCTabBar`（UITabBar 子类）时，按钮是 UIKit 的 `UITabBarButton`。
+  **把按钮 `hidden` + 手写 frame 是无效的**：UITabBar 每次 `layoutSubviews` 都按 `items` 重新摆一遍，
+  覆盖我们的 frame，洞留在原地。日志会出现「移除成功 / 等分重排 4 项」但界面毫无变化 —— 两者可以同时为真。
+- 正解：改 `bar.items`。先按 `UITabBarButton` 的 `frame.origin.x` 排序求下标，
+  再按标题校验该下标上的 `UITabBarItem.title` 是否就是要删的项（顺序可能不一致），然后 `setItems:` 删除。
+  item 对象保持不变 → `UITabBarController` 的 item→VC 映射不受影响，点哪个 tab 还进哪个页。
+- 反例（更危险）：删 `viewControllers` 项。自绘栏（`myTabBtn` / `jumpToVideoTab:` / 固定下标逻辑）
+  会整体错位，点「我的」跳到「消息」。
+- 验证口径：日志有时间戳。用户回传的日志若在启动后 3 秒内结束，就不能说明「页面里的钩子没命中」——
+  那页根本没被打开过。要么让用户按顺序操作后再取日志，要么自己埋「切 Tab 即抓整窗视图树」的探针，
+  不留「装上了但没人看」的往返。

@@ -239,7 +239,7 @@ static char kBTBTabTimerKey;
 - (void)tick:(NSTimer *)t {
     self.ticks += 1;
     UIViewController *h = self.host;
-    if (!h || self.ticks > 4) { [t invalidate]; return; }
+    if (!h || self.ticks > 6) { [t invalidate]; return; }
     if (gBTBTabDepth > 0) return;
     gBTBTabDepth = 1;
     @try {
@@ -256,7 +256,7 @@ static void BTBTabScheduleRecheck(UIViewController *host) {
     BTBTabRecheck *rc = [[BTBTabRecheck alloc] init];
     rc.host = host;
     rc.ticks = 0;
-    NSTimer *tm = [NSTimer scheduledTimerWithTimeInterval:0.35 target:rc
+    NSTimer *tm = [NSTimer scheduledTimerWithTimeInterval:0.20 target:rc
                                                   selector:@selector(tick:) userInfo:nil repeats:YES];
     objc_setAssociatedObject(host, &kBTBTabTimerKey, tm, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -298,13 +298,10 @@ static void btb_tab_layout(id self, SEL _cmd) {
     @try {
         IMP orig = BTBTabOrigIMP(object_getClass(self), &kBTBTabLayoutOrigKey);
         if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-        if (BTBHideVideoTab && BTBTabPassAllowed(self)) {
-            if ([self isKindOfClass:[UIViewController class]]) {
-                BTBTabApply(self);
-                BTBTabVisualApply(((UIViewController *)self).view);
-            } else if ([self isKindOfClass:[UIView class]]) {
-                BTBTabVisualApply((UIView *)self);
-            }
+        /* layout 里不改任何东西：只排一次延时复查，改动全部放到 layout 之外做，
+           这样即使宿主在自己的布局里再触发布局，也不存在「改 frame → 再布局 → 再改」的回路 */
+        if (BTBHideVideoTab && [self isKindOfClass:[UIViewController class]]) {
+            BTBTabScheduleRecheck((UIViewController *)self);
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[tab] 改造异常：%@", e.reason);
@@ -321,7 +318,7 @@ static void btb_tab_appear(id self, SEL _cmd, BOOL animated) {
         if (BTBHideVideoTab && [self isKindOfClass:[UIViewController class]]) {
             BTBTabApply(self);
             BTBTabVisualApply(((UIViewController *)self).view);
-            BTBTabScheduleRecheck(self);
+            BTBTabScheduleRecheck((UIViewController *)self);
         }
     } @catch (NSException *e) {
         BTBLogAlways(@"[tab] 改造异常：%@", e.reason);

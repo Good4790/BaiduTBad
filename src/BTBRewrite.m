@@ -30,57 +30,82 @@ static int  gBTBLogFD = -1;
 static int  gBTBMirrorFD = -1;
 static char gBTBLogPath[512] = {0};
 static char gBTBMirrorPath[512] = {0};
+static int  gBTBLogTries = 0;
 
-static BOOL BTBOpenAppend(const char *path, int *outFD) {
+static BOOL BTBOpenAppend(const char *path, int *outFD, int *outErr) {
     if (!path || !path[0]) return NO;
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = 0; mkdir(dir, 0777); }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) return NO;
+    if (fd < 0) { if (outErr) *outErr = errno; return NO; }
     fchmod(fd, 0666);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     *outFD = fd;
+    if (outErr) *outErr = 0;
     return YES;
+}
+
+/* 打开时立刻写一行，保证文件不是空的（用户看到空文件会以为没工作） */
+static void BTBWriteRaw(int fd, const char *text) {
+    if (fd < 0 || !text) return;
+    size_t len = strlen(text);
+    while (len > 0) {
+        ssize_t n = write(fd, text, len);
+        if (n <= 0) break;
+        text += n;
+        len -= (size_t)n;
+    }
 }
 
 static void BTBResolveLogFDs(void) {
     if (gBTBLogFD >= 0) return;
 
-    char container[512] = {0};
+    /* 容器内的候选放在最前面：沙盒 App 只有自己容器一定可写。
+       之前只取 NSTemporaryDirectory() 一个来源，万一它在这一时刻拿不到值
+       （构造期很早），就会四个候选全空，表现成「任何路径都没有日志」。 */
+    NSMutableArray *cands = [NSMutableArray array];
+    NSString *home = NSHomeDirectory();
     NSString *tmp = NSTemporaryDirectory();
-    if (tmp.length) {
-        snprintf(container, sizeof(container), "%s/BaiduTBad.log",
-                 [tmp fileSystemRepresentation]);
+    if (home.length) {
+        [cands addObject:[home stringByAppendingPathComponent:@"tmp/BaiduTBad.log"]];
+        [cands addObject:[home stringByAppendingPathComponent:@"Documents/BaiduTBad.log"]];
+        [cands addObject:[home stringByAppendingPathComponent:@"Library/Caches/BaiduTBad.log"]];
     }
+    if (tmp.length) [cands addObject:[tmp stringByAppendingPathComponent:@"BaiduTBad.log"]];
+    [cands addObject:@"/var/mobile/Library/Logs/BaiduTBad.log"];
+    [cands addObject:@"/var/tmp/BaiduTBad.log"];
+    [cands addObject:@"/var/mobile/Library/Caches/BaiduTBad.log"];
 
-    const char *cands[4] = {
-        "/var/mobile/Library/Logs/BaiduTBad.log",
-        "/var/tmp/BaiduTBad.log",
-        "/var/mobile/Library/Caches/BaiduTBad.log",
-        container[0] ? container : NULL,
-    };
-    for (int i = 0; i < 4; i++) {
-        if (!cands[i]) continue;
-        if (BTBOpenAppend(cands[i], &gBTBLogFD)) {
-            snprintf(gBTBLogPath, sizeof(gBTBLogPath), "%s", cands[i]);
+    NSMutableString *report = [NSMutableString string];
+    int err = 0;
+    for (NSString *p in cands) {
+        if (![p isKindOfClass:[NSString class]] || !p.length) continue;
+        const char *c = [p fileSystemRepresentation];
+        if (!c) continue;
+        if (BTBOpenAppend(c, &gBTBLogFD, &err)) {
+            snprintf(gBTBLogPath, sizeof(gBTBLogPath), "%s", c);
+            BTBWriteRaw(gBTBLogFD, "=== BaiduTBad log opened ===\n");
             break;
         }
+        [report appendFormat:@" %s(errno=%d)", c, err];
     }
 
-    /* 镜像：主日志若不在容器里，就再开一份容器副本（沙盒 App 只有这里一定写得进） */
-    if (container[0] && gBTBLogPath[0] && strcmp(gBTBLogPath, container) != 0) {
-        if (BTBOpenAppend(container, &gBTBMirrorFD)) {
-            snprintf(gBTBMirrorPath, sizeof(gBTBMirrorPath), "%s", container);
+    if (gBTBLogFD >= 0) {
+        /* 再开一份容器镜像做冗余（主日志若在 /var 上被清掉还有备份） */
+        for (NSString *p in cands) {
+            const char *c = [p fileSystemRepresentation];
+            if (!c || strcmp(c, gBTBLogPath) == 0) continue;
+            if (BTBOpenAppend(c, &gBTBMirrorFD, &err)) {
+                snprintf(gBTBMirrorPath, sizeof(gBTBMirrorPath), "%s", c);
+                BTBWriteRaw(gBTBMirrorFD, "=== BaiduTBad log (mirror) opened ===\n");
+                break;
+            }
         }
-    }
-    if (gBTBLogFD < 0 && gBTBMirrorFD >= 0) {
-        /* 主路径全挂：直接用容器那份当主 */
-        gBTBLogFD = gBTBMirrorFD;
-        gBTBMirrorFD = -1;
-        snprintf(gBTBLogPath, sizeof(gBTBLogPath), "%s", gBTBMirrorPath);
-        gBTBMirrorPath[0] = 0;
+    } else if (gBTBLogTries < 5) {
+        gBTBLogTries++;
+        NSLog(@"[BaiduTBad] 日志文件全部打不开：%@", report);
     }
 }
 

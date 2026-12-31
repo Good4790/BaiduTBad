@@ -25,6 +25,7 @@ BOOL BTBSlimPersonal = YES;
 
 static char kBTBPPCountKey;
 static char kPPRestyledKey;
+static __thread int gBTBPPDepth = 0;
 static NSMutableDictionary *gBTBPPOrig = nil;
 static NSMutableArray *gBTBPPHookedClasses = nil;
 static BOOL gBTBPPDumpedOnce = NO;
@@ -317,12 +318,44 @@ static void BTBPPApply(id host, UIView *root) {
                  rows.capsule != NULL);
 }
 
+#pragma mark - 延时复查
+
+static char kBTBPPTimerKey;
+static void BTBPPApply(id host, UIView *root);
+
+@interface BTBPPRecheck : NSObject
+@property (nonatomic, weak) UIViewController *host;
+@property (nonatomic, assign) NSInteger ticks;
+@end
+
+@implementation BTBPPRecheck
+- (void)tick:(NSTimer *)t {
+    self.ticks += 1;
+    UIViewController *h = self.host;
+    if (!h || self.ticks > 6) { [t invalidate]; return; }
+    if (gBTBPPDepth > 0) return;
+    gBTBPPDepth = 1;
+    @try { BTBPPApply(h, h.view); } @catch (NSException *e) {}
+    gBTBPPDepth = 0;
+}
+@end
+
+static void BTBPPScheduleRecheck(UIViewController *host) {
+    if (!host) return;
+    if (objc_getAssociatedObject(host, &kBTBPPTimerKey)) return;
+    BTBPPRecheck *rc = [[BTBPPRecheck alloc] init];
+    rc.host = host;
+    rc.ticks = 0;
+    NSTimer *tm = [NSTimer scheduledTimerWithTimeInterval:0.20 target:rc
+                                                  selector:@selector(tick:) userInfo:nil repeats:YES];
+    objc_setAssociatedObject(host, &kBTBPPTimerKey, tm, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 #pragma mark - 钩子
 
 static char kPPLayoutOrigKey;
 static char kPPAppearOrigKey;
 static char kPPSubLayoutOrigKey;
-static __thread int gBTBPPDepth = 0;
 
 static IMP BTBPPOrigIMP(Class c, char *key) {
     for (Class k = c; k; k = class_getSuperclass(k)) {
@@ -343,13 +376,18 @@ static UIView *BTBPPRootOf(id self) {
  * 深度必须在「调用原实现之前」置位，否则宿主实现内部再触发一次布局时又会进到这里，
  * 形成 原实现→钩子→原实现 的无限递归（1.2.0/1.2.1 的崩溃就是这么来的）。
  */
+static void BTBPPScheduleRecheck(UIViewController *host);
+
 static void btb_pp_layout(id self, SEL _cmd) {
     if (gBTBPPDepth > 0) return;      /* 重入：连原实现一起跳过 */
     gBTBPPDepth = 1;
     @try {
         IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPLayoutOrigKey);
         if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-        if (BTBSlimPersonal) BTBPPApply(self, BTBPPRootOf(self));
+        /* layout 里不改 frame：只排延时复查，改动全部放到 layout 之外 */
+        if (BTBSlimPersonal && [self isKindOfClass:[UIViewController class]]) {
+            BTBPPScheduleRecheck((UIViewController *)self);
+        }
     } @catch (NSException *e) {
         BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
     }
@@ -362,7 +400,11 @@ static void btb_pp_appear(id self, SEL _cmd, BOOL animated) {
     @try {
         IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPAppearOrigKey);
         if (orig) ((void(*)(id, SEL, BOOL))orig)(self, _cmd, animated);
-        if (BTBSlimPersonal) BTBPPApply(self, BTBPPRootOf(self));
+        if (BTBSlimPersonal) {
+            BTBPPApply(self, BTBPPRootOf(self));
+            if ([self isKindOfClass:[UIViewController class]])
+                BTBPPScheduleRecheck((UIViewController *)self);
+        }
     } @catch (NSException *e) {
         BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
     }
@@ -376,7 +418,12 @@ static void btb_pp_sublayout(id self, SEL _cmd) {
     @try {
         IMP orig = BTBPPOrigIMP(object_getClass(self), &kPPSubLayoutOrigKey);
         if (orig) ((void(*)(id, SEL))orig)(self, _cmd);
-        if (BTBSlimPersonal) BTBPPApply(self, (UIView *)self);
+        /* 视图级 layoutSubviews 同样只排复查 */
+        if (BTBSlimPersonal && [((UIView *)self).superview isKindOfClass:[UIView class]]) {
+            UIResponder *r = (UIResponder *)self;
+            while (r && ![r isKindOfClass:[UIViewController class]]) r = r.nextResponder;
+            if ([r isKindOfClass:[UIViewController class]]) BTBPPScheduleRecheck((UIViewController *)r);
+        }
     } @catch (NSException *e) {
         BTBLogAlways(@"[personal] 整形异常：%@", e.reason);
     }

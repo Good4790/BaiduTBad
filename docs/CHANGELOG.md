@@ -124,3 +124,29 @@ if (gBTBTabDepth > 0) return;    // ← 深度到这才置位，已经晚了
   文件取不到时可用 `log show --predicate 'eventMessage CONTAINS "BaiduTBad"'` 看。
 
 产物：`BaiduTBad_1.2.2_RootHide.deb`（50,632 字节）。1.2.1 归入 `archive/`。
+
+## 1.2.3 (2026-12-31)
+
+**问题**：1.2.2 装机后容器 tmp 里只看到别的插件的 `AppCacheFree.log`（空文件），`BaiduTBad.log` 全盘搜不到。
+说明我们的日志一次都没落盘，不是重名冲突（`AppCacheFree.log` 是 AppCacheFree 自己的）。
+
+**原因**：`BTBResolveLogFDs` 的容器候选只取 `NSTemporaryDirectory()` 一个来源，且它在 dylib 构造期
+（很早）可能拿不到值 → 只剩 `/var/mobile/Library/Logs`、`/var/tmp`、`/var/mobile/Library/Caches` 三个
+沙盒必拒的路径 → 四个候选全失败，文件从未创建。崩溃又发生在第一次布局里，来不及再试第二次。
+
+### 修法
+
+- 容器候选改成 **`NSHomeDirectory()` 优先**：`<容器>/tmp` → `<容器>/Documents` → `<容器>/Library/Caches`，
+  再拼 `NSTemporaryDirectory()`（可能为 nil 时不再影响其它候选），最后才是三个 `/var` 路径。
+- 打开成功后**立刻写一行** `=== BaiduTBad log opened ===`，避免出现"空文件以为没工作"的误判；
+  镜像同样写一行 `(mirror)`。
+- 全路径失败时把每个候选的 `errno` 打到 `NSLog`（最多 5 次），下次就不会只能靠猜。
+
+### 另外（针对反复崩溃的保险）
+
+- **所有界面改动移出 layout**：`viewDidLayoutSubviews` / `layoutSubviews` 里只**排一个延时复查**
+  （0.20s 间隔、最多 6 次的 NSTimer），真正的隐藏/改 frame 全部在 layout 之外执行。
+  这样即使宿主在自己的布局里再触发布局，也不存在「改 frame → 再布局 → 再改」的回路。
+- 重入深度依然在调用原实现之前置位、重入时连原实现一起跳过（双保险）。
+
+产物：`BaiduTBad_1.2.3_RootHide.deb`（51,888 字节）。1.2.2 归入 `archive/`。

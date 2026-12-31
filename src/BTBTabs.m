@@ -309,14 +309,12 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     }
     if (vis.count < 2) return;
 
-    /* 红点定位改成「锚在所属按钮的右上角」：
-       第一次见到这个红点时，记下它相对按钮右边沿的间距 gap（实测 268 - 298 = -30），
-       之后每轮都用「当前按钮右边沿 + gap」摆放。
-       不能用「相对中心偏移」——按钮每轮都会被 UIKit 摆回 5 槽、而我们再挪走，
-       中心偏移会被反复累加，红点会一轮一轮往左爬，最后爬到左上角。 */
+    /* 红点定位：直接钉在所属按钮的「右上角」，不再做任何相对偏移推算。
+       之前两版都错在「用当前位置反推偏移」—— 按钮每轮被 UIKit 摆回 5 槽再被我们挪走，
+       反推出来的偏移一轮偏一点，红点最终爬到左上角（1.2.9）或停在内侧（1.3.0）。
+       钉右上角是唯一与槽位无关、且每轮结果相同的写法。 */
     NSMutableArray *badges = [NSMutableArray array];
     NSMutableArray *owners = [NSMutableArray array];
-    NSMutableArray *gaps = [NSMutableArray array];
     for (UIView *sv in bar.subviews) {
         if ([NSStringFromClass([sv class]) rangeOfString:@"Badge" options:NSCaseInsensitiveSearch].location == NSNotFound)
             continue;
@@ -327,20 +325,9 @@ static void BTBTabBarArrangeNow(UIView *bar) {
             CGFloat d = fabs(sv.center.x - b.center.x);
             if (d < bestD) { bestD = d; best = b; }
         }
-        if (!best || bestD > bar.bounds.size.width * 0.25) continue;
-
-        NSNumber *cached = objc_getAssociatedObject(sv, &kBTBTabBadgeGapKey);
-        CGFloat gap;
-        if (!cached) {
-            gap = sv.frame.origin.x - CGRectGetMaxX(best.frame);
-            objc_setAssociatedObject(sv, &kBTBTabBadgeGapKey, @(gap),
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        } else {
-            gap = cached.doubleValue;
-        }
+        if (!best || bestD > bar.bounds.size.width * 0.30) continue;
         [badges addObject:sv];
         [owners addObject:best];
-        [gaps addObject:@(gap)];
     }
 
     CGFloat barW = bar.bounds.size.width;
@@ -359,19 +346,20 @@ static void BTBTabBarArrangeNow(UIView *bar) {
     for (NSUInteger i = 0; i < badges.count; i++) {
         UIView *bg = [badges objectAtIndex:i];
         UIView *owner = [owners objectAtIndex:i];
-        CGFloat gap = [[gaps objectAtIndex:i] doubleValue];
-        CGFloat x = CGRectGetMaxX(owner.frame) + gap;
-        if (fabs(bg.frame.origin.x - x) >= 0.5) {
+        CGRect of = owner.frame;
+        CGFloat x = CGRectGetMaxX(of) - bg.frame.size.width - 2.0;   /* 右上角，留 2pt 内缩 */
+        CGFloat y = of.origin.y + 2.0;
+        if (fabs(bg.frame.origin.x - x) >= 0.5 || fabs(bg.frame.origin.y - y) >= 0.5) {
             CGRect f = bg.frame;
-            f.origin.x = x;
+            f.origin = CGPointMake(x, y);
             bg.frame = f;
         }
-        [xs addObject:[NSString stringWithFormat:@"%@@%.0f", BTBTabLabelIn(owner, 0) ?: @"?", bg.frame.origin.x]];
+        [xs addObject:[NSString stringWithFormat:@"%@@%.0f,%.0f", BTBTabLabelIn(owner, 0) ?: @"?", x, y]];
     }
 
     if (!gBTBTabBadgeLogged && badges.count) {
         gBTBTabBadgeLogged = YES;
-        BTBLogAlways(@"[tab] 红点跟随（锚定按钮右上角）：%@",
+        BTBLogAlways(@"[tab] 红点钉在按钮右上角：%@",
                      [xs componentsJoinedByString:@","]);
     }
 }
@@ -657,6 +645,15 @@ static NSString *BTBProbeText(UIView *v) {
 static void BTBProbeDump(UIView *v, int depth, NSUInteger *budget, NSMutableString *out) {
     if (!v || *budget == 0 || depth > 10) return;
     (*budget)--;
+    {
+        static BOOL flutterLogged = NO;
+        if (!flutterLogged &&
+            [NSStringFromClass([v class]) rangeOfString:@"Flutter" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            flutterLogged = YES;
+            BTBLogAlways(@"[probe] 发现 %@ → 该页由 Flutter/Dart 渲染，ObjC 钩子（类/方法 swizzle）对它无效",
+                         NSStringFromClass([v class]));
+        }
+    }
     NSString *t = BTBProbeText(v);
     if (t.length > 20) t = [t substringToIndex:20];
     [out appendFormat:@"%*s%@ %@%.0fx%.0f@%.0f,%.0f%@\n", depth * 2, "",

@@ -368,3 +368,32 @@ TBCTabBar
 （最多 8 次）。这样即使「我的」页不经过我们那 131 个 Personal/Lego 钩子，也能从视图树里看到它到底是什么。
 
 产物：`BaiduTBad_1.3.0_RootHide.deb`。1.2.9 归入 `archive/`。
+
+## 1.3.1 (2026-12-31) —— 红点钉右上角；确认「我的」页是 Flutter 渲染
+
+### 红点
+
+1.2.9 用「相对按钮中心的偏移」、1.3.0 用「缓存相对右边沿的间距」，两者都错在**用当前位置反推偏移**：
+按钮每轮被 UIKit 摆回 5 槽再被我们挪走，反推出的偏移一轮偏一点 —— 1.2.9 红点爬到左上角，
+1.3.0 停在 `x=211`（消息槽 199..270 的内侧）。本版不再推算，直接钉：
+`x = 按钮右边沿 - 红点宽 - 2`、`y = 按钮顶 + 2`。与槽位无关，每轮结果相同。
+日志：`[tab] 红点钉在按钮右上角：消息@248,3`。
+
+### 「我的」页：Flutter 渲染，四条需求从根上无法用 ObjC 钩子实现
+
+补上 `tabBar:didSelectItem:` 探针后，点击「我的」能记到 `[tab] 点击底栏项「我的」 items序=4`，
+紧接着 `[probe]` 视图树里是这个结构：
+
+```
+UIViewControllerWrapperView 375x812
+  UIView 375x812
+    FlutterView 375x729@0,0      ← 整页由 Flutter(Dart) 绘制
+TBCTabBar 375x83@0,729
+```
+
+结论：`我的` 页跑在 `App.framework` 的 Dart 侧（`flutter_assets/packages/personal_center`），
+视图里没有 `TBCPersonalCreateCenterView` / `TBCDynamicPersonalFunctionsView` 这些原生类，
+所以 1.2.5 起那 131 个类钩子、`bindData:`/`setupSubviews` 重写、胶囊隐藏**一件事都不可能生效**。
+之前所有版本在「我的」页上的失败都不是匹配条件写错，而是**这一页根本不是 ObjC 渲染**。
+
+产物：`BaiduTBad_1.3.1_RootHide.deb`。1.3.0 归入 `archive/`。

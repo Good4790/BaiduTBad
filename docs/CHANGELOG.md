@@ -1121,3 +1121,8 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - 修法：加 `CADisplayLink`（mainRunLoop / NSRunLoopCommonModes）每帧核对 `gAniTop.view.transform.tx` 与目标 `gAniDX`，偏差 >0.4pt 就重贴（连同下层 -0.28W 的偏移），从根本上压住宿主的 layout 覆盖；手势开始即起，松手/回弹/完成即停。
 - `Changed` 增加限流跟踪日志：`右滑跟踪 dx=… 贴上=… 顶层父=…`，可直接判断"贴上了却被抹"还是"根本没贴"。
 - 修正 `%s` 传中文导致的日志乱码（改用 `%@`）。
+
+## 1.9.0
+- 用户反馈 1.8.9「还是不跟手」。1.8.9 日志显示 transform 确实贴住了（`右滑跟踪 dx=72 贴上=72`），但 `顶层父=UIViewControllerWrapperView` —— 位移写在了 VC 自己的 view 上，而它被 `UIViewControllerWrapperView` 裁剪（该 wrapper 的 bounds 就等于页面尺寸），于是数值变了、画面一点没动。
+- 改为位移「页面 view 在导航容器内的**直接子视图祖先**」（即 `UINavigationTransitionView` 那一层，天然不裁剪、只包含当前页），并由 ticker 每帧校验重贴；若页面直接被 nav 容器持有则跳过跟手并记日志。
+- 新增一次性取证日志：`右滑：跟手层=<类>(<尺寸>) 页面层=<类>(<尺寸>) 父=<类>`，可直接确认位移层选对没有。

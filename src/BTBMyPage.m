@@ -652,6 +652,7 @@ static BOOL gAniOwnBelow = NO;
 static CGRect gAniBelowFrame = {0};
 static CGFloat gAniW = 375.0;
 static CGFloat gAniDX = 0;
+static __unsafe_unretained UIView *gAniTarget = nil;   /* 真正被位移的那一层（导航容器内的顶层包装，避免被 wrapper 裁剪） */
 static CADisplayLink *gAniLink = nil;
 
 @interface BTBMySwipeTicker : NSObject
@@ -795,7 +796,7 @@ static void BTBMySwipeStopTicker(void) {
 }
 
 static void BTBMySwipeReset(void) {
-    @try { if (gAniTop) gAniTop.view.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
+    @try { if (gAniTarget) gAniTarget.transform = CGAffineTransformIdentity; } @catch (NSException *e) { }
     if (gAniOwnBelow && gAniBelow) {
         @try {
             UIView *bv = gAniBelow.view;
@@ -804,7 +805,7 @@ static void BTBMySwipeReset(void) {
         } @catch (NSException *e) { }
     }
     BTBMySwipeStopTicker();
-    gAniDX = 0;
+    gAniDX = 0; gAniTarget = nil;
     gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
 }
 
@@ -822,6 +823,14 @@ static BOOL BTBMySwipePrepare(UINavigationController *n) {
         UIView *tv = top.view;
         if (!bv || !tv || tv.superview == nil) return NO;
         gAniW = n.view.bounds.size.width > 1 ? n.view.bounds.size.width : 375.0;
+        UIView *target = tv;
+        while (target.superview && target.superview != n.view) target = target.superview;
+        if (target == n.view) { BTBLogAlways(@"[my] 右滑：页面直接被导航容器持有，跳过跟手"); return NO; }
+        gAniTarget = target;
+        BTBLogAlways(@"[my] 右滑：跟手层=%@(%.0fx%.0f) 页面层=%@(%.0fx%.0f) 父=%@",
+                     NSStringFromClass([target class]), target.frame.size.width, target.frame.size.height,
+                     NSStringFromClass([tv class]), tv.frame.size.width, tv.frame.size.height,
+                     NSStringFromClass([tv.superview class]));
         gAniNav = n; gAniTop = top; gAniBelow = below;
         gAniOwnBelow = (bv.superview != n.view);
         gAniBelowFrame = bv.frame;
@@ -846,7 +855,7 @@ static void BTBMySwipeApply(CGFloat dx) {
     gAniDX = dx;
     BTBMySwipeStartTicker();
     @try {
-        gAniTop.view.transform = CGAffineTransformMakeTranslation(dx, 0);
+        (gAniTarget ?: gAniTop.view).transform = CGAffineTransformMakeTranslation(dx, 0);
         if (gAniBelow) {
             CGFloat k = 0.28 * gAniW;
             gAniBelow.view.transform = CGAffineTransformMakeTranslation(dx * 0.28 - k, 0);
@@ -858,16 +867,18 @@ static void BTBMySwipeApply(CGFloat dx) {
 static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
     if (!gAniReady || gAniNav != n) { if (done) done(); return; }
     UIViewController *top = gAniTop;
+    UIView *target = gAniTarget;
     CGFloat w = gAniW;
     BTBMySwipeStopTicker();
     gAniDX = w;
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
-            top.view.transform = CGAffineTransformMakeTranslation(w, 0);
+            target.transform = CGAffineTransformMakeTranslation(w, 0);
             if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) {
         @try {
+            target.transform = CGAffineTransformIdentity;
             top.view.transform = CGAffineTransformIdentity;
             if (gAniBelow) gAniBelow.view.transform = CGAffineTransformIdentity;
             if (gAniOwnBelow && gAniBelow) {
@@ -877,7 +888,7 @@ static void BTBMySwipeCommit(UINavigationController *n, void (^done)(void)) {
             }
         } @catch (NSException *e) { }
         BTBMySwipeStopTicker();
-        gAniDX = 0;
+        gAniDX = 0; gAniTarget = nil;
         gAniNav = nil; gAniTop = nil; gAniBelow = nil; gAniReady = NO; gAniOwnBelow = NO;
         if (done) done();
     }];
@@ -887,10 +898,10 @@ static void BTBMySwipeRollback(void) {
     BTBMySwipeStopTicker();
     gAniDX = 0;
     if (!gAniReady) return;
-    UIViewController *top = gAniTop;
+    UIView *target = gAniTarget;
     [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         @try {
-            top.view.transform = CGAffineTransformIdentity;
+            target.transform = CGAffineTransformIdentity;
             if (gAniBelow) gAniBelow.view.transform = CGAffineTransformMakeTranslation(-0.28 * gAniW, 0);
         } @catch (NSException *e) { }
     } completion:^(BOOL finished) { BTBMySwipeReset(); }];
@@ -1004,9 +1015,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other 
         CGFloat ddx = [g translationInView:g.view].x;
         BTBMySwipeApply(ddx);
         if (sTrack % 8 == 1 || ddx > 200)
-            BTBLogAlways(@"[my] 右滑跟踪 dx=%.0f 贴上=%.0f 顶层父=%@",
-                         ddx, gAniTop ? gAniTop.view.transform.tx : -1,
-                         gAniTop ? NSStringFromClass([gAniTop.view.superview class]) : @"-");
+            BTBLogAlways(@"[my] 右滑跟踪 dx=%.0f 贴上=%.0f 跟手层=%@",
+                         ddx, gAniTarget ? gAniTarget.transform.tx : -1,
+                         gAniTarget ? NSStringFromClass([gAniTarget class]) : @"-");
         return;
     }
     if (st == UIGestureRecognizerStateCancelled || st == UIGestureRecognizerStateFailed) {

@@ -779,3 +779,25 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 并在样本行后面带上 `cell类型：…`，用来判断这些列表到底用哪几个 cell（下一版按类名兜底）。
 
 产物：`BaiduTBad_1.7.4_RootHide.deb`。
+
+## 1.7.5 (2026-12-31) —— 进入主页后右滑返回失效
+
+现象：点用户卡进入个人主页（`TBCRebornPersonalTabController`）后，屏幕左缘右滑退不回去。
+
+根因：贴吧的导航条是自绘的 `TBCNavigationController`，这类页面通常会把
+`interactivePopGestureRecognizer` 关掉，或把它的 `delegate` 换成只认自家页面的实现；
+我们 push 进去的页面就继承了这个「不许右滑」的状态。
+
+做法（`BTBMyEnableSwipeBack()`）：
+1. push 之后把 `nav.interactivePopGestureRecognizer.enabled = YES`；
+2. 把 `delegate` 换成自建的 `BTBPopGestureDelegate`，`gestureRecognizerShouldBegin:` 只在
+   「栈深 ≥ 2、没有进行中的转场、顶页在窗口上」时返回 YES —— 比一律 YES 安全，不会在根页卡死；
+3. 不参与与其他手势的并发（避免和页面里横向分页/视频手势打架）；
+4. 0.7s 后再确认一次（`btb_reenableSwipe:`）：宿主常在 `viewDidAppear:` 里把 delegate 抢回去，
+   这一步发现被换就重新接管，并打日志：
+```
+[my] 右滑返回：原 enabled=0 delegate=TBCNavigationController 栈深=2
+[my] 右滑返回：delegate 被宿主换回（TBCNavigationController），已重新接管
+```
+
+产物：`BaiduTBad_1.7.5_RootHide.deb`。

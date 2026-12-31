@@ -600,6 +600,49 @@ static UIViewController *BTBTopMostVC(void) {
     return vc;
 }
 
+/* 右滑返回：宿主自绘导航条的页面常常把 interactivePopGestureRecognizer 关掉
+ * （或把 delegate 换成「只允许原生页」的实现），我们 push 进去的页面右滑就死。
+ * 这里在 push 之后把手势重新打开，换成一个只看「栈里是否还有上一页」的 delegate。 */
+@interface BTBPopGestureDelegate : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UINavigationController *nav;
+@end
+
+@implementation BTBPopGestureDelegate
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    UINavigationController *nav = self.nav;
+    if (!nav) return NO;
+    if (nav.viewControllers.count < 2) return NO;
+    if (nav.transitionCoordinator) return NO;                 /* 正在转场，别抢 */
+    if (nav.topViewController.view.window == nil) return NO;
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return NO;
+}
+@end
+
+static BTBPopGestureDelegate *gBTBPopDelegate = nil;
+
+static void BTBMyEnableSwipeBack(UINavigationController *nav) {
+    if (!nav) return;
+    UIGestureRecognizer *g = nav.interactivePopGestureRecognizer;
+    if (!g) {
+        BTBLogAlways(@"[my] 无 interactivePopGestureRecognizer（%@）", NSStringFromClass([nav class]));
+        return;
+    }
+    BTBLogAlways(@"[my] 右滑返回：原 enabled=%d delegate=%@ 栈深=%lu",
+                 (int)g.enabled,
+                 g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)",
+                 (unsigned long)nav.viewControllers.count);
+    g.enabled = YES;
+    if (!gBTBPopDelegate) gBTBPopDelegate = [[BTBPopGestureDelegate alloc] init];
+    gBTBPopDelegate.nav = nav;
+    g.delegate = gBTBPopDelegate;
+    /* 有些宿主还会顺手把导航栏手势层关掉，这里一并恢复 */
+    if (!nav.view.userInteractionEnabled) nav.view.userInteractionEnabled = YES;
+}
+
 static void BTBMyPush(UIViewController *vc) {
     UIViewController *top = BTBTopMostVC();
     UINavigationController *nav = top.navigationController;
@@ -607,11 +650,32 @@ static void BTBMyPush(UIViewController *vc) {
     if (nav) {
         @try { vc.hidesBottomBarWhenPushed = YES; } @catch (NSException *e) { }
         [nav pushViewController:vc animated:YES];
+        BTBMyEnableSwipeBack(nav);
+        /* 转场结束后再确认一次：宿主可能在 viewDidAppear 里把 delegate 抢回去 */
+        [nav performSelector:NSSelectorFromString(@"btb_reenableSwipe:") withObject:nil afterDelay:0.7];
     } else {
         vc.modalPresentationStyle = UIModalPresentationFullScreen;
         [top presentViewController:vc animated:YES completion:nil];
     }
 }
+
+/* 转场结束后再打开一次右滑返回（宿主会在 viewDidAppear 里重设 delegate） */
+@interface UINavigationController (BTBMySwipe)
+@end
+@implementation UINavigationController (BTBMySwipe)
+- (void)btb_reenableSwipe:(id)unused {
+    UIGestureRecognizer *g = self.interactivePopGestureRecognizer;
+    if (!g) return;
+    if (!g.enabled) g.enabled = YES;
+    if (g.delegate != gBTBPopDelegate) {
+        if (!gBTBPopDelegate) gBTBPopDelegate = [[BTBPopGestureDelegate alloc] init];
+        gBTBPopDelegate.nav = self;
+        g.delegate = gBTBPopDelegate;
+        BTBLogAlways(@"[my] 右滑返回：delegate 被宿主换回（%@），已重新接管", 
+                     g.delegate ? NSStringFromClass([g.delegate class]) : @"(nil)");
+    }
+}
+@end
 
 static BOOL BTBMyOpenClass(NSString *clsName, NSString *initSel) {
     Class c = NSClassFromString(clsName);

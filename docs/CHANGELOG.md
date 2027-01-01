@@ -1156,6 +1156,16 @@ C 结构或悬空指针，`objc_opt_respondsToSelector` 直接触发 SIGTRAP —
 - ③根因：`BTBInstallEdgeBack` 里 `if (BTBHandOverToHostGesture(nav)) return;` 会早退，导致我们的手势永远只挂在启动时那个 nav 上，别的 nav（模态、独立容器、push 出来的新栈）完全没挂。
   修法：去掉早退，一律先"关宿主交互式手势"再把手势同步到当前 `nav.view`；新增 `UINavigationController -pushViewController:animated:` 与 `TBCNavigationController` 同名方法钩子，每次 push 后补挂 + 解卡；`viewDidAppear` 钩子补充模态/父容器为 nav 的情况。
 
+## 2.0.1（2026-01-02）
+
+**适配 + 全模块盘点 + 修消息页空白**
+
+- **环境适配**：`Depends` 改为 `ellekit | mobilesubstrate, firmware (>= 15.0)`；确认 `llvm-nm -u` 无任何 substrate 符号（纯 ObjC runtime swizzle），ElleKit 1.2-3 注入器直接可用；包内路径维持 `var/jb/...` 以匹配 Dopamine RootHide 的 jbroot 重定向；`control` 描述重写为当前真实功能（原文还写着"去掉视频 Tab""日志写 /var/mobile/Library/Logs"，均已过期）。
+- **修消息页空白**：去掉「通知权限」引导后留下的空白，根因是只做了视图 `hidden`、没断数据。改为在 `TBCChatMessageListViewController` 上：`isShowPushNotice` 恒 NO、`setIsShowPushNotice:`/`showPushNoticeAfterServen`/`showPushNoticeCellAfterClose`/`resetIsShowPushNotice` 空实现、`setPushNoticeCell:` 恒存 nil（宿主不再创建/延迟插入）；再用 `cellForRowAtIndexPath:` 认领该 cell、`heightForRowAtIndexPath:` 返回 0 + `beginUpdates/endUpdates` 收行（兜底，不在 layoutSubviews 写 frame）。同套钩子也挂到 `TBCChatContactsViewController`。
+- **源码盘点**：新增 `docs/源码盘点-2.0.1.md`，逐模块列职责/钩子/状态；源码 5,255 行。
+- 编译：`-Wall -Wextra -Wunused-function` 0 warning；deb 114,424 字节。
+- 已知限制（写进盘点文档）：`程序化广告屏蔽` 行打开的是 H5（`closeDspActionControlURL`），12.0.3 无对应 VC 与本地字段，行内无法翻开关，实际拦截由网络层规则保证。
+
 ## 2.0.0（2026-01-01）正式版
 
 **代码清点 / 冗余清除 / 日志关闭 / 质量规范**（功能与 1.9.8 一致，无行为变更）

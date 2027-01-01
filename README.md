@@ -210,3 +210,7 @@ tests/pb_test.c    protobuf 规则自测（合成报文）
 ### 2.0.0 正式版（代码清点版）
 功能与 1.9.8 一致，只做清理：删掉旧 Flutter 个人页模块（`BTBPersonal.m`/`BTBPPClass.m`，命中 0）与右滑自建动画整组死代码；未用函数/变量清零；
 日志默认全关（plist `LogAll` 打开才写，仅保留每次启动一行 `BTBLogBoot`）；`-Wall` 0 warning；源码 6,298 → 5,158 行。
+
+### 2.0.1
+适配 Dopamine RootHide + ElleKit 1.2-3（无 substrate 符号依赖）；修消息页「通知权限」引导去掉后的空白（数据层关闭 + 行高返 0）；
+逐模块盘点见 `docs/源码盘点-2.0.1.md`。

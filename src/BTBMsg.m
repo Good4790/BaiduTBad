@@ -180,6 +180,101 @@ static void BTBMsgSweepThrottled(UIView *root) {
 }
 @end
 
+
+/* ============================================================================
+ * 「通知权限」引导的**真正关闭**（不只是把视图藏起来）
+ *
+ * 1.9.x 只做了把 TBCMessageFeedHeaderPushNoticeCell 设 hidden：视图不画了，但它占的那一行
+ * 高度还在 —— 消息页顶部就和被挖掉一块一样，留一条空白。
+ * 12.0.3 里这个引导的开关在 TBCChatMessageListViewController 上：
+ *   isShowPushNotice / setIsShowPushNotice: / showPushNoticeAfterServen /
+ *   showPushNoticeCellAfterClose / resetIsShowPushNotice / pushNoticeCell
+ * 所以这里分两层：
+ *   ① 从数据层断掉：开关一律 NO、延迟插入的两个入口变空实现、pushNoticeCell 置 nil；
+ *   ② 兜底收行：万一宿主已经把这一行插进来，就记住它的 indexPath 并把行高返 0，
+ *      再 beginUpdates/endUpdates 让表格重算高度（不在 layoutSubviews 里写 frame，避免递归）。
+ * ========================================================================== */
+static NSMutableSet<NSString *> *gBTBMsgZeroRows = nil;   /* "表指针-段-行" */
+static void *kBTBMsgRowTableKey = &kBTBMsgRowTableKey;
+
+@interface NSObject (BTBMsgPushNotice)
+- (BOOL)btbmsg_isShowPushNotice;
+- (void)btbmsg_setIsShowPushNotice:(BOOL)v;
+- (void)btbmsg_showPushNoticeAfterServen;
+- (void)btbmsg_showPushNoticeCellAfterClose;
+- (void)btbmsg_resetIsShowPushNotice;
+- (void)btbmsg_setPushNoticeCellBTB:(id)cell;
+- (CGFloat)btbmsg_heightForRowAtIndexPath:(NSIndexPath *)ip;
+- (UITableViewCell *)btbmsg_cellForRowAtIndexPath:(NSIndexPath *)ip;
+@end
+
+@implementation NSObject (BTBMsgPushNotice)
+
+- (BOOL)btbmsg_isShowPushNotice { return NO; }
+- (void)btbmsg_setIsShowPushNotice:(BOOL)v { (void)v; }
+- (void)btbmsg_showPushNoticeAfterServen { }
+- (void)btbmsg_showPushNoticeCellAfterClose { }
+- (void)btbmsg_resetIsShowPushNotice { }
+
+- (void)btbmsg_setPushNoticeCellBTB:(id)cell { (void)cell; }   /* 永远存 nil */
+
+- (void)btbmsg_markZeroRow:(UITableView *)tv indexPath:(NSIndexPath *)ip {
+    if (!tv || !ip) return;
+    if (!gBTBMsgZeroRows) gBTBMsgZeroRows = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld", (void *)tv, (long)ip.section, (long)ip.row];
+    if ([gBTBMsgZeroRows containsObject:key]) return;
+    [gBTBMsgZeroRows addObject:key];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { [tv beginUpdates]; [tv endUpdates]; } @catch (NSException *e) { }
+    });
+}
+
+- (UITableViewCell *)btbmsg_cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *cell = [self btbmsg_cellForRowAtIndexPath:ip];   /* 替换选择子 = 原实现 */
+    if ([NSStringFromClass([cell class]) rangeOfString:@"FeedHeaderPushNotice"].location != NSNotFound) {
+        cell.hidden = YES;
+        cell.alpha = 0.0;
+        id tv = nil;
+        @try { tv = [self valueForKey:@"tableView"]; } @catch (NSException *e) { }
+        if (![tv isKindOfClass:[UITableView class]] && [cell.superview isKindOfClass:[UITableView class]]) tv = cell.superview;
+        [self btbmsg_markZeroRow:[tv isKindOfClass:[UITableView class]] ? (UITableView *)tv : nil indexPath:ip];
+        BTBLogAlways(@"[msg] 通知引导行已收成 0 高：%ld-%ld", (long)ip.section, (long)ip.row);
+    }
+    return cell;
+}
+
+- (CGFloat)btbmsg_heightForRowAtIndexPath:(NSIndexPath *)ip {
+    CGFloat h = [self btbmsg_heightForRowAtIndexPath:ip];
+    if (!gBTBMsgZeroRows) return h;
+    id tv = nil;
+    @try { tv = [self valueForKey:@"tableView"]; } @catch (NSException *e) { }
+    if (![tv isKindOfClass:[UITableView class]]) return h;
+    NSString *key = [NSString stringWithFormat:@"%p-%ld-%ld", (void *)tv, (long)ip.section, (long)ip.row];
+    if ([gBTBMsgZeroRows containsObject:key]) return 0.0;
+    return h;
+}
+
+@end
+
+static void BTBInstallPushNoticeOff(Class c) {
+    if (!c) return;
+    BTBMsgSwizzle(c, @selector(isShowPushNotice), @selector(btbmsg_isShowPushNotice));
+    BTBMsgSwizzle(c, @selector(setIsShowPushNotice:), @selector(btbmsg_setIsShowPushNotice:));
+    BTBMsgSwizzle(c, @selector(showPushNoticeAfterServen), @selector(btbmsg_showPushNoticeAfterServen));
+    BTBMsgSwizzle(c, @selector(showPushNoticeCellAfterClose), @selector(btbmsg_showPushNoticeCellAfterClose));
+    BTBMsgSwizzle(c, @selector(resetIsShowPushNotice), @selector(btbmsg_resetIsShowPushNotice));
+    if (class_getInstanceMethod(c, @selector(setPushNoticeCell:))) {
+        BTBMsgSwizzle(c, @selector(setPushNoticeCell:), @selector(btbmsg_setPushNoticeCellBTB:));
+    }
+    if (class_getInstanceMethod(c, @selector(tableView:heightForRowAtIndexPath:))) {
+        BTBMsgSwizzle(c, @selector(tableView:heightForRowAtIndexPath:), @selector(btbmsg_heightForRowAtIndexPath:));
+    }
+    if (class_getInstanceMethod(c, @selector(tableView:cellForRowAtIndexPath:))) {
+        BTBMsgSwizzle(c, @selector(tableView:cellForRowAtIndexPath:), @selector(btbmsg_cellForRowAtIndexPath:));
+    }
+    BTBLogAlways(@"[msg] 通知权限引导已从数据层关闭：%@", NSStringFromClass(c));
+}
+
 void BTBInstallMsgHooks(void) {
     {
         Method m = class_getInstanceMethod([UITableView class], @selector(layoutSubviews));
@@ -219,6 +314,8 @@ void BTBInstallMsgHooks(void) {
     }
 
     if (NSClassFromString(@"TBCMessageFeedHeaderPushNoticeCell")) {
-        BTBLogAlways(@"[msg] TBCMessageFeedHeaderPushNoticeCell 存在（通知权限引导直接隐藏）");
+        BTBLogAlways(@"[msg] TBCMessageFeedHeaderPushNoticeCell 存在（视图层兜底隐藏）");
     }
+    BTBInstallPushNoticeOff(NSClassFromString(@"TBCChatMessageListViewController"));
+    BTBInstallPushNoticeOff(NSClassFromString(@"TBCChatContactsViewController"));
 }
